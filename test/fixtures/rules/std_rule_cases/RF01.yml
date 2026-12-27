@@ -862,3 +862,126 @@ test_pass_tsql_containstable_join_arguments:
   configs:
     core:
       dialect: tsql
+
+test_pass_mysql_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # In MySQL the target table of an UPDATE is parsed as a from_expression,
+  # so the alias `p` is nested inside a from_expression_element. References
+  # to that alias inside a correlated subquery should still resolve.
+  pass_str: |
+    UPDATE llx_product AS p
+    SET p.stock = (
+        SELECT SUM(ps.reel)
+        FROM llx_product_stock AS ps
+        WHERE ps.fk_product = p.rowid
+    );
+  configs:
+    core:
+      dialect: mysql
+
+test_pass_snowflake_semantic_view_references:
+  # Semantic-view identifiers belong to the semantic model, not the outer FROM.
+  pass_str: |
+    SELECT order_date, revenue
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+        METRICS orders.revenue
+        WHERE orders.quantity * orders.unit_price > 100
+    )
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_snowflake_semantic_view_facts:
+  pass_str: |
+    SELECT order_id, unit_price
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_id
+        FACTS orders.unit_price
+    )
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_select_reference:
+  # Outer relational references remain subject to RF01.
+  fail_str: |
+    SELECT missing.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_where_reference:
+  fail_str: |
+    SELECT sv.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+    WHERE missing.order_date > sv.order_date
+  line_numbers: [6]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_join_reference:
+  fail_str: |
+    SELECT sv.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+    JOIN date_targets AS targets
+        ON missing.order_date = targets.order_date
+  line_numbers: [7]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_ordinary_outer_reference:
+  fail_str: |
+    SELECT missing.order_date
+    FROM orders
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_mysql_multi_table_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # Aliases of every target of a multi-table UPDATE (including joined
+  # tables) should resolve from correlated subqueries.
+  pass_str: |
+    UPDATE t1 AS a
+    INNER JOIN t2 AS b ON a.id = b.id
+    SET a.x = (
+        SELECT SUM(c.v)
+        FROM t3 AS c
+        WHERE c.k = b.id
+    );
+  configs:
+    core:
+      dialect: mysql
+
+test_pass_mysql_comma_multi_table_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # The comma-style multi-table UPDATE parses each target as a sibling
+  # from_expression (not a join_clause), so every alias must still resolve
+  # from a correlated subquery.
+  pass_str: |
+    UPDATE t1 AS a, t2 AS b
+    SET a.x = (
+        SELECT SUM(c.v)
+        FROM t3 AS c
+        WHERE c.k = b.id
+    );
+  configs:
+    core:
+      dialect: mysql

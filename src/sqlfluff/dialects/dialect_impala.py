@@ -161,9 +161,7 @@ impala_dialect.add(
     ),
     KuduRangePartitionElementGrammar=Sequence(
         "PARTITION",
-        Ref.keyword("IF", optional=True),
-        Ref.keyword("NOT", optional=True),
-        Ref.keyword("EXISTS", optional=True),
+        Ref("IfNotExistsGrammar", optional=True),
         Ref("KuduRangePartitionSpecGrammar"),
     ),
     KuduRangePartitionGrammar=Sequence(
@@ -603,6 +601,38 @@ class CreateRoleStatementSegment(ansi.CreateRoleStatementSegment):
         "CREATE",
         "ROLE",
         Ref("SingleIdentifierGrammar"),
+    )
+
+
+class ValuesClauseSegment(ansi.ValuesClauseSegment):
+    """A `VALUES` clause like in `INSERT` and `SELECT` for Impala.
+
+    See: https://impala.apache.org/docs/build/html/topics/impala_values.html
+    """
+
+    type = "values_clause"
+    match_grammar: Matchable = Sequence(
+        "VALUES",
+        Delimited(
+            Sequence(
+                Bracketed(
+                    Delimited(
+                        "DEFAULT",
+                        Sequence(
+                            OneOf(
+                                "DEFAULT",
+                                Ref("LiteralGrammar"),
+                                Ref("ExpressionSegment"),
+                            ),
+                            Ref("AliasExpressionSegment"),
+                        ),
+                        Ref("LiteralGrammar"),
+                        Ref("ExpressionSegment"),
+                    ),
+                    parse_mode=ParseMode.GREEDY,
+                ),
+            ),
+        ),
     )
 
 
