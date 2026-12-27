@@ -1,12 +1,14 @@
 """Helpers for generating patches to fix files."""
 
 import logging
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
 from sqlfluff.core.helpers.slice import is_zero_slice
 from sqlfluff.core.parser import BaseSegment
+from sqlfluff.core.parser.helpers import inside_next_segment_flags
 from sqlfluff.core.parser.markers import PositionMarker
 from sqlfluff.core.templaters import TemplatedFile
 
@@ -122,7 +124,8 @@ def _iter_templated_patches(
         templated_idx = segment.pos_marker.templated_slice.start
         insert_buff = ""
         first_segment_pos: Optional[PositionMarker] = None
-        for seg in segments:
+        inside_next = inside_next_segment_flags(segments)
+        for idx, seg in enumerate(segments):
             # First check for insertions.
             # At this stage, everything should have a position.
             assert seg.pos_marker
@@ -151,13 +154,16 @@ def _iter_templated_patches(
             # source characters between `templated_idx` and the placeholder's
             # templated position (e.g. the opening quote of a quoted literal).
             # See: https://github.com/sqlfluff/sqlfluff/issues/6261
+            # The same applies to any zero-length segment (e.g. an `{% if %}`
+            # placeholder or its indent) positioned inside a later sibling.
+            # See: https://github.com/sqlfluff/sqlfluff/issues/8611
             if (
                 seg.is_type("placeholder")
                 and seg.raw == ""
                 and is_zero_slice(seg.pos_marker.templated_slice)
                 and not is_zero_slice(seg.pos_marker.source_slice)
                 and getattr(seg, "block_type", "") == "templated"
-            ):
+            ) or inside_next[idx]:
                 # Yield any embedded source fixes (rare, but possible).
                 yield from _iter_source_fix_patches(seg, templated_file=templated_file)
                 # Do NOT update templated_idx here.  The placeholder occupies no
@@ -184,9 +190,16 @@ def _iter_templated_patches(
                 # first raw, not the pos marker of the whole thing. That accounts
                 # better for loops.
                 first_segment_pos = first_segment_pos or seg.pos_marker
+                # A gap before this segment is a deletion, also when the insert
+                # buffer is not empty, so the slice must cover the gap.
+                # See: https://github.com/sqlfluff/sqlfluff/issues/8611
                 templated_slice = slice(
                     templated_idx,
-                    max(first_segment_pos.templated_slice.start, templated_idx),
+                    max(
+                        first_segment_pos.templated_slice.start,
+                        templated_idx,
+                        seg.pos_marker.templated_slice.start,
+                    ),
                 )
                 yield FixPatch(
                     # Whether the source slice is zero depends on the start_diff.
@@ -198,7 +211,7 @@ def _iter_templated_patches(
                     # be greater than or equal to the start.
                     source_slice=(
                         templated_file.templated_slice_to_source_slice(templated_slice)
-                        if start_diff > 0 and not insert_buff
+                        if start_diff > 0
                         else slice(
                             source_idx,
                             max(first_segment_pos.source_slice.start, source_idx),
@@ -283,11 +296,16 @@ def generate_source_patches(
     linter_logger.debug("### Beginning Patch Iteration.")
     filtered_source_patches = []
     dedupe_buffer: set[tuple[tuple[int, int], str]] = set()
+    patches = list(_iter_templated_patches(tree, templated_file=templated_file))
+    # A loop renders the same source more than once. A patch to that source
+    # changes every rendering, so if it changes code, and not just whitespace,
+    # it's only safe if each rendering asked for it.
+    patch_counts = Counter(patch.dedupe_tuple() for patch in patches)
+    literal_renderings = _literal_renderings(templated_file)
+    has_loops = any(count > 1 for count in literal_renderings.values())
     # We use enumerate so that we get an index for each patch. This is entirely
     # so when debugging logs we can find a given patch again!
-    for idx, patch in enumerate(
-        _iter_templated_patches(tree, templated_file=templated_file)
-    ):
+    for idx, patch in enumerate(patches):
         linter_logger.debug("  %s Yielded patch: %s", idx, patch)
         _log_hints(patch, templated_file)
 
@@ -296,6 +314,23 @@ def generate_source_patches(
         if dedupe_tuple in dedupe_buffer:
             linter_logger.info(
                 "      - Skipping. Source space Duplicate: %s",
+                dedupe_tuple,
+            )
+            continue
+
+        renderings = (
+            _count_renderings(patch.source_slice, literal_renderings)
+            if has_loops
+            else 1
+        )
+        if patch_counts[dedupe_tuple] < renderings and not _is_whitespace_patch(
+            patch, templated_file
+        ):
+            linter_logger.info(
+                "      - Skipping. Patch changes code in source rendered %s "
+                "times, but only %s renderings were fixed: %s",
+                renderings,
+                patch_counts[dedupe_tuple],
                 dedupe_tuple,
             )
             continue
@@ -349,6 +384,49 @@ def generate_source_patches(
 
     # Sort the patches before building up the file.
     return sorted(filtered_source_patches, key=lambda x: x.source_slice.start)
+
+
+def _literal_renderings(templated_file: TemplatedFile) -> Counter[tuple[int, int]]:
+    """Count how many times each literal of the source is rendered.
+
+    Each iteration of a loop adds the literals of its body to the sliced file
+    again, with the same source slice, so these are rendered more than once.
+    """
+    return Counter(
+        (slc.source_slice.start, slc.source_slice.stop)
+        for slc in templated_file.sliced_file
+        if slc.slice_type == "literal"
+    )
+
+
+def _count_renderings(
+    source_slice: slice, literal_renderings: Counter[tuple[int, int]]
+) -> int:
+    """How many times the literal source a patch touches is rendered.
+
+    A patch can touch more than one literal, so take the most renderings of
+    any of them: if any of that source is in a loop body, every iteration has
+    to ask for the patch. A zero-length patch touches the literals that it's
+    inside or at the edge of.
+    """
+    return max(
+        (
+            count
+            for (start, stop), count in literal_renderings.items()
+            if (
+                start <= source_slice.start <= stop
+                if source_slice.start == source_slice.stop
+                else start < source_slice.stop and source_slice.start < stop
+            )
+        ),
+        default=1,
+    )
+
+
+def _is_whitespace_patch(patch: FixPatch, templated_file: TemplatedFile) -> bool:
+    """Whether a patch only replaces whitespace with whitespace."""
+    source = templated_file.source_str[patch.source_slice]
+    return not source.strip() and not patch.fixed_raw.strip()
 
 
 def _patches_conflict(first: FixPatch, second: FixPatch) -> bool:

@@ -1,6 +1,7 @@
 """Contains the CLI."""
 
 # Standard library imports
+import hashlib
 import json
 import logging
 import os
@@ -8,7 +9,7 @@ import sys
 import time
 from itertools import chain
 from logging import LogRecord
-from typing import Any, Callable, Dict, List, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union, cast
 
 # Third-party imports
 import click
@@ -21,7 +22,12 @@ from sqlfluff.cli import EXIT_ERROR, EXIT_FAIL, EXIT_SUCCESS
 from sqlfluff.cli.autocomplete import dialect_shell_complete, shell_completion_enabled
 from sqlfluff.cli.formatters import OutputStreamFormatter, format_linting_result_header
 from sqlfluff.cli.helpers import LazySequence, get_package_version
-from sqlfluff.cli.outputstream import OutputStream, make_output_stream
+from sqlfluff.cli.outputstream import (
+    OutputKind,
+    OutputPolicy,
+    OutputStream,
+    make_output_stream,
+)
 
 # Import from sqlfluff core.
 from sqlfluff.core import (
@@ -36,6 +42,7 @@ from sqlfluff.core import (
     dialect_selector,
 )
 from sqlfluff.core.config import progress_bar_configuration
+from sqlfluff.core.errors import SQLFluffSkipFile
 from sqlfluff.core.linter import LintingResult, ParsedString
 from sqlfluff.core.linter.linted_file import TMP_PRS_ERROR_TYPES
 from sqlfluff.core.plugin.host import get_plugin_manager
@@ -86,6 +93,20 @@ def apply_recursion_limit(
             )
 
 
+if TYPE_CHECKING:  # pragma: no cover
+    from mypy_extensions import mypyc_attr
+else:
+    # mypy_extensions isn't a runtime dependency, and the decorator only
+    # matters to mypyc, which reads it from the TYPE_CHECKING import above.
+    def mypyc_attr(*attrs: str, **kwattrs: object) -> Callable[[type], type]:
+        """Leave the class unchanged when running uncompiled."""
+        return lambda cls: cls
+
+
+# mypyc can't compile a native class that inherits from a class known only
+# from a stub (here logging.StreamHandler): it doesn't know the instance
+# layout. mypy 2.5 made that an error, and suggests this decorator.
+@mypyc_attr(native_class=False)
 class StreamHandlerTqdm(logging.StreamHandler):
     """Modified StreamHandler which takes care of writing within `tqdm` context.
 
@@ -137,7 +158,9 @@ def _get_filtered_parse_violations(
     if root_variant:
         assert root_variant.tree
         ignore_mask, ignore_violations = IgnoreMask.from_tree(
-            root_variant.tree, allowed_rules_ref_map
+            root_variant.tree,
+            allowed_rules_ref_map,
+            dialect=parsed_string.config.get("dialect_obj"),
         )
     else:
         ignore_mask, ignore_violations = IgnoreMask.from_source_with_dialect(
@@ -432,8 +455,18 @@ def core_options(f: Callable) -> Callable:
 def lint_options(f: Callable) -> Callable:
     """Add lint operation options to commands via a decorator.
 
-    These are cli commands that do linting, i.e. `lint` and `fix`.
+    These are cli commands that do linting, i.e. `lint`, `fix`, and `format`.
     """
+    f = click.option(
+        "-q",
+        "--quiet",
+        is_flag=True,
+        help=(
+            "Suppresses routine status and progress output while preserving "
+            "diagnostics and command results. NOTE: It cannot be used together "
+            "with -v/--verbose."
+        ),
+    )(f)
     f = click.option(
         "-p",
         "--processes",
@@ -472,6 +505,18 @@ def lint_options(f: Callable) -> Callable:
         help="Perform the operation regardless of .sqlfluffignore configurations",
     )(f)
     return f
+
+
+def _apply_quiet_option(quiet: bool, kwargs: dict[str, Any]) -> None:
+    """Validate quiet and override configured verbosity."""
+    if not quiet:
+        return
+    if kwargs["verbose"]:
+        click.echo(
+            "ERROR: The --quiet flag can only be used if --verbose is not set.",
+        )
+        sys.exit(EXIT_ERROR)
+    kwargs["verbose"] = 0
 
 
 def get_config(
@@ -542,6 +587,7 @@ def get_linter_and_formatter(
     cfg: FluffConfig,
     output_stream: Optional[OutputStream] = None,
     show_lint_violations: bool = False,
+    output_policy: Optional[OutputPolicy] = None,
 ) -> tuple[Linter, OutputStreamFormatter]:
     """Get a linter object given a config."""
     try:
@@ -553,10 +599,11 @@ def get_linter_and_formatter(
     except KeyError:  # pragma: no cover
         click.echo(f"Error: Unknown dialect '{cfg.get('dialect')}'")
         sys.exit(EXIT_ERROR)
+    output_policy = output_policy or OutputPolicy(verbosity=cfg.get("verbose"))
     formatter = OutputStreamFormatter(
         output_stream=output_stream or make_output_stream(cfg),
         nocolor=cfg.get("nocolor"),
-        verbosity=cfg.get("verbose"),
+        output_policy=output_policy,
         output_line_length=cfg.get("output_line_length"),
         show_lint_violations=show_lint_violations,
     )
@@ -639,6 +686,40 @@ def dump_file_payload(filename: Optional[str], payload: str) -> None:
         click.echo(payload)
 
 
+def _use_rust_engine(
+    config: "FluffConfig", fmt: Optional[str]
+) -> bool:  # pragma: no cover
+    """Whether Rust should drive orchestration (discover/render/lex/parse).
+
+    Gated by ``core.use_rust_engine`` (``False``/``auto``/``True``, default
+    ``False``), and only for machine-readable output — the ``human`` format
+    still uses the Python formatter path. ``auto`` degrades to Python when
+    ``sqlfluffrs`` is missing; ``True`` warns if it's unavailable. Distinct
+    from ``use_rust_parser`` (which gates only the parse *algorithm*).
+    """
+    val = config.get("use_rust_engine")
+    if val in (False, "False", "false", 0, "0"):
+        return False
+    if fmt == FormatType.human.value:
+        return False
+    try:
+        import sqlfluffrs
+
+        has_rust = hasattr(sqlfluffrs, "engine_parse_paths")
+    except ImportError:  # pragma: no cover
+        has_rust = False
+    if val in (True, "True", "true", 1, "1"):
+        if not has_rust:  # pragma: no cover
+            click.echo(
+                "WARNING: use_rust_engine is set but the sqlfluffrs engine is "
+                "unavailable; falling back to the Python path.",
+                err=True,
+            )
+        return has_rust
+    # "auto": use it when available.
+    return has_rust
+
+
 @cli.command()
 @common_options
 @core_options
@@ -693,6 +774,7 @@ def lint(
     nofail: bool,
     recursion_limit: Optional[int],
     disregard_sqlfluffignores: bool,
+    quiet: bool = False,
     logger: Optional[logging.Logger] = None,
     bench: bool = False,
     processes: Optional[int] = None,
@@ -721,6 +803,7 @@ def lint(
         echo 'select col from tbl' | sqlfluff lint -
 
     """
+    _apply_quiet_option(quiet, kwargs)
     apply_recursion_limit(
         recursion_limit,
         extra_config_path=extra_config_path,
@@ -731,12 +814,21 @@ def lint(
         extra_config_path, ignore_local_config, require_dialect=False, **kwargs
     )
     non_human_output = (format != FormatType.human.value) or (write_output is not None)
+    verbose = config.get("verbose")
+    output_policy = OutputPolicy(
+        verbosity=verbose,
+        quiet=quiet,
+        machine_output=format != FormatType.human.value,
+    )
     file_output = None
     output_stream = make_output_stream(config, format, write_output)
-    lnt, formatter = get_linter_and_formatter(config, output_stream)
+    lnt, formatter = get_linter_and_formatter(
+        config, output_stream, output_policy=output_policy
+    )
 
-    verbose = config.get("verbose")
-    progress_bar_configuration.disable_progress_bar = disable_progress_bar
+    progress_bar_configuration.disable_progress_bar = bool(
+        disable_progress_bar
+    ) or not output_policy.allows(OutputKind.PROGRESS)
 
     formatter.dispatch_config(lnt)
 
@@ -749,10 +841,14 @@ def lint(
     )
 
     # Output the results as we go
-    if verbose >= 1 and not non_human_output:
-        click.echo(format_linting_result_header())
+    if not non_human_output:
+        formatter.dispatch_message(
+            format_linting_result_header(),
+            OutputKind.VERBOSE,
+            minimum_verbosity=1,
+        )
 
-    with PathAndUserErrorHandler(formatter):
+    with lnt, PathAndUserErrorHandler(formatter):
         # add stdin if specified via lone '-'
         if ("-",) == paths:
             if stdin_filename:
@@ -774,8 +870,12 @@ def lint(
             )
 
     # Output the final stats
-    if verbose >= 1 and not non_human_output:
-        click.echo(formatter.format_linting_stats(result, verbose=verbose))
+    if not non_human_output:
+        formatter.dispatch_message(
+            formatter.format_linting_stats(result),
+            OutputKind.VERBOSE,
+            minimum_verbosity=1,
+        )
 
     if format == FormatType.json.value:
         file_output = json.dumps(result.as_records())
@@ -966,6 +1066,65 @@ def lint(
         }
 
         file_output = json.dumps(sarif_output, indent=2)
+    elif format == FormatType.gitlab.value:
+        # GitLab Code Quality report format (Code Climate compatible):
+        # https://docs.gitlab.com/ci/testing/code_quality/#code-quality-report-format
+        gitlab_result = []
+        severity = {
+            "notice": "info",
+            "warning": "major",
+            "failure": "critical",
+            "error": "critical",
+        }[annotation_level]
+        for record in result.as_records():
+            try:
+                filepath = os.path.relpath(record["filepath"])
+            except ValueError:
+                # Windows paths on different drives have no relative representation.
+                filepath = record["filepath"]
+            filepath = filepath.replace("\\", "/")
+            for violation in record["violations"]:
+                gitlab_result.append(
+                    {
+                        "check_name": str(violation["code"]),
+                        "description": f"{violation['code']}: {violation['description']}",
+                        # The annotation_level is configurable, but will only apply
+                        # to any SQLFluff rules which have not been downgraded
+                        # to warnings using the `warnings` config value. Any which have
+                        # been set to warn rather than fail will always be given the
+                        # `info` annotation level in the serialised result.
+                        "severity": severity if not violation["warning"] else "info",
+                        "fingerprint": hashlib.md5(
+                            ":".join(
+                                [
+                                    filepath,
+                                    str(violation["code"]),
+                                    str(violation["start_line_no"]),
+                                    str(violation["start_line_pos"]),
+                                ]
+                            ).encode("utf-8"),
+                            usedforsecurity=False,
+                        ).hexdigest(),
+                        "location": {
+                            "path": filepath,
+                            "positions": {
+                                "begin": {
+                                    "line": violation["start_line_no"],
+                                    "column": violation["start_line_pos"],
+                                },
+                                "end": {
+                                    "line": violation.get(
+                                        "end_line_no", violation["start_line_no"]
+                                    ),
+                                    "column": violation.get(
+                                        "end_line_pos", violation["start_line_pos"]
+                                    ),
+                                },
+                            },
+                        },
+                    }
+                )
+        file_output = json.dumps(gitlab_result, indent=2)
 
     if file_output:
         dump_file_payload(write_output, file_output)
@@ -974,7 +1133,7 @@ def lint(
         result.persist_timing_records(persist_timing)
 
     output_stream.close()
-    if bench:
+    if bench and not non_human_output:
         click.echo("==== overall timings ====")
         click.echo(formatter.cli_table([("Clock time", result.total_time)]))
         timing_summary = result.timing_summary()
@@ -1003,14 +1162,16 @@ def do_fixes(
     fixed_file_suffix: str = "",
 ) -> bool:
     """Actually do the fixes."""
-    if formatter and formatter.verbosity >= 0:
-        click.echo("Persisting Changes...")
+    if formatter:
+        formatter.dispatch_message("Persisting Changes...", OutputKind.STATUS)
     res = result.persist_changes(
         formatter=formatter, fixed_file_suffix=fixed_file_suffix
     )
     if all(res.values()):
-        if formatter and formatter.verbosity >= 0:
-            click.echo("Done. Please check your files to confirm.")
+        if formatter:
+            formatter.dispatch_message(
+                "Done. Please check your files to confirm.", OutputKind.STATUS
+            )
         return True
     # If some failed then return false
     click.echo(
@@ -1155,8 +1316,9 @@ def _paths_fix(
 ) -> None:
     """Handle fixing from paths."""
     # Lint the paths (not with the fix argument at this stage), outputting as we go.
-    if formatter.verbosity >= 0:
-        click.echo("==== finding fixable violations ====")
+    formatter.dispatch_message(
+        "==== finding fixable violations ====", OutputKind.STATUS
+    )
     exit_code = EXIT_SUCCESS
 
     with PathAndUserErrorHandler(formatter):
@@ -1189,10 +1351,12 @@ def _paths_fix(
     )
 
     if num_fixable > 0:
-        if check and formatter.verbosity >= 0:
-            click.echo("==== fixing violations ====")
+        if check:
+            formatter.dispatch_message("==== fixing violations ====", OutputKind.STATUS)
 
-        click.echo(f"{num_fixable} fixable linting violations found")
+        formatter.dispatch_message(
+            f"{num_fixable} fixable linting violations found", OutputKind.ACTION
+        )
 
         if check:
             click.echo(
@@ -1201,8 +1365,7 @@ def _paths_fix(
             c = click.getchar().lower()
             click.echo("...")
             if c in ("y", "\r", "\n"):
-                if formatter.verbosity >= 0:
-                    click.echo("Attempting fixes...")
+                formatter.dispatch_message("Attempting fixes...", OutputKind.STATUS)
                 success = do_fixes(
                     result,
                     formatter,
@@ -1220,13 +1383,17 @@ def _paths_fix(
                 click.echo("Aborting...")
                 exit_code = EXIT_FAIL
     else:
-        if formatter.verbosity >= 0:
-            click.echo("==== no fixable linting violations found ====")
-            formatter.completion_message()
+        formatter.dispatch_message(
+            "==== no fixable linting violations found ====", OutputKind.STATUS
+        )
+        formatter.completion_message()
 
     num_unfixable = sum(p.num_unfixable_lint_errors for p in result.paths)
-    if num_unfixable > 0 and formatter.verbosity >= 0:
-        click.echo("  [{} unfixable linting violations found]".format(num_unfixable))
+    if num_unfixable > 0:
+        formatter.dispatch_message(
+            "  [{} unfixable linting violations found]".format(num_unfixable),
+            OutputKind.DIAGNOSTIC,
+        )
         exit_code = max(exit_code, EXIT_FAIL)
 
     if bench:
@@ -1287,16 +1454,6 @@ def _paths_fix(
     ),
 )
 @click.option(
-    "-q",
-    "--quiet",
-    is_flag=True,
-    help=(
-        "Reduces the amount of output to stdout to a minimal level. "
-        "This is effectively the opposite of -v. NOTE: It cannot be "
-        "used together with -v/--verbose."
-    ),
-)
-@click.option(
     "-x",
     "--fixed-suffix",
     default=None,
@@ -1335,7 +1492,7 @@ def fix(
     check: bool = False,
     bench: bool = False,
     quiet: bool = False,
-    fixed_suffix: str = "",
+    fixed_suffix: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
     processes: Optional[int] = None,
     disable_progress_bar: Optional[bool] = False,
@@ -1353,6 +1510,7 @@ def fix(
     character to indicate reading from *stdin* or a dot/blank ('.'/' ') which will
     be interpreted like passing the current working directory as a path argument.
     """
+    _apply_quiet_option(quiet, kwargs)
     apply_recursion_limit(
         recursion_limit,
         extra_config_path=extra_config_path,
@@ -1361,27 +1519,28 @@ def fix(
     )
     # some quick checks
     fixing_stdin = ("-",) == paths
-    if quiet:
-        if kwargs["verbose"]:
-            click.echo(
-                "ERROR: The --quiet flag can only be used if --verbose is not set.",
-            )
-            sys.exit(EXIT_ERROR)
-        kwargs["verbose"] = -1
-
     config = get_config(
         extra_config_path, ignore_local_config, require_dialect=False, **kwargs
     )
+    if fixed_suffix is None:
+        configured_suffix = config.get("fixed_suffix", default="")
+        fixed_suffix = "" if configured_suffix is None else str(configured_suffix)
     fix_even_unparsable = config.get("fix_even_unparsable")
+    verbose = config.get("verbose")
+    output_policy = OutputPolicy(verbosity=verbose, quiet=quiet)
     output_stream = make_output_stream(
         config, None, os.devnull if fixing_stdin else None
     )
     lnt, formatter = get_linter_and_formatter(
-        config, output_stream, show_lint_violations
+        config,
+        output_stream,
+        show_lint_violations,
+        output_policy=output_policy,
     )
 
-    verbose = config.get("verbose")
-    progress_bar_configuration.disable_progress_bar = disable_progress_bar
+    progress_bar_configuration.disable_progress_bar = bool(
+        disable_progress_bar
+    ) or not output_policy.allows(OutputKind.PROGRESS)
 
     formatter.dispatch_config(lnt)
 
@@ -1403,7 +1562,7 @@ def fix(
             err=True,
         )
 
-    with PathAndUserErrorHandler(formatter):
+    with lnt, PathAndUserErrorHandler(formatter):
         # handle stdin case. should output formatted sql to stdout and nothing else.
         if fixing_stdin:
             if stdin_filename:
@@ -1448,8 +1607,9 @@ def cli_format(
     paths: tuple[str],
     disregard_sqlfluffignores: bool,
     recursion_limit: Optional[int],
+    quiet: bool = False,
     bench: bool = False,
-    fixed_suffix: str = "",
+    fixed_suffix: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
     processes: Optional[int] = None,
     disable_progress_bar: Optional[bool] = False,
@@ -1470,6 +1630,7 @@ def cli_format(
     character to indicate reading from *stdin* or a dot/blank ('.'/' ') which will
     be interpreted like passing the current working directory as a path argument.
     """
+    _apply_quiet_option(quiet, kwargs)
     apply_recursion_limit(
         recursion_limit,
         extra_config_path=extra_config_path,
@@ -1504,13 +1665,21 @@ def cli_format(
     config = get_config(
         extra_config_path, ignore_local_config, require_dialect=False, **kwargs
     )
+    if fixed_suffix is None:
+        configured_suffix = config.get("fixed_suffix", default="")
+        fixed_suffix = "" if configured_suffix is None else str(configured_suffix)
+    verbose = config.get("verbose")
+    output_policy = OutputPolicy(verbosity=verbose, quiet=quiet)
     output_stream = make_output_stream(
         config, None, os.devnull if fixing_stdin else None
     )
-    lnt, formatter = get_linter_and_formatter(config, output_stream)
+    lnt, formatter = get_linter_and_formatter(
+        config, output_stream, output_policy=output_policy
+    )
 
-    verbose = config.get("verbose")
-    progress_bar_configuration.disable_progress_bar = disable_progress_bar
+    progress_bar_configuration.disable_progress_bar = bool(
+        disable_progress_bar
+    ) or not output_policy.allows(OutputKind.PROGRESS)
 
     formatter.dispatch_config(lnt)
 
@@ -1522,7 +1691,7 @@ def cli_format(
         stderr_output=fixing_stdin,
     )
 
-    with PathAndUserErrorHandler(formatter):
+    with lnt, PathAndUserErrorHandler(formatter):
         # handle stdin case. should output formatted sql to stdout and nothing else.
         if fixing_stdin:
             if stdin_filename:
@@ -1672,6 +1841,88 @@ def parse(
         stderr_output=non_human_output,
     )
 
+    # EXPERIMENTAL: let Rust drive discover→render→lex→parse for machine-readable
+    # output. On success this exits directly; on failure under `auto` (for a path)
+    # it falls through to the Python path below. `--include-meta` needs position
+    # info the Rust record path doesn't emit yet, and `--parse-statistics`
+    # timing isn't collected by the Rust path, so both stay on the Python path.
+    if (
+        _use_rust_engine(c, format) and not include_meta and not parse_statistics
+    ):  # pragma: no cover
+        import sqlfluffrs
+
+        force = str(c.get("use_rust_engine")) in ("True", "true", "1")
+        try:
+            if path == "-":
+                stdin_config = lnt.config
+                if stdin_filename:
+                    stdin_config = stdin_config.make_child_from_path(
+                        stdin_filename, require_dialect=False
+                    )
+                results: Optional[list] = sqlfluffrs.engine_parse_paths(
+                    ["-"],
+                    stdin_config,
+                    formatter,
+                    stdin_content=sys.stdin.read(),
+                    stdin_filename=stdin_filename or "stdin",
+                    code_only=code_only,
+                    include_meta=include_meta,
+                )
+            else:
+                results = sqlfluffrs.engine_parse_paths(
+                    [path],
+                    lnt.config,
+                    formatter,
+                    code_only=code_only,
+                    include_meta=include_meta,
+                )
+        except SQLFluffUserError as err:
+            # Mirror PathAndUserErrorHandler: a user error (e.g. no dialect
+            # specified) is reported cleanly with no traceback.
+            click.echo(
+                "\nUser Error: " + formatter.colorize(str(err), Color.red),
+                err=True,
+            )
+            sys.exit(EXIT_ERROR)
+        except Exception as err:  # noqa: BLE001
+            # Can't re-read stdin after consuming it, so a stdin failure always
+            # propagates; a path failure under `auto` degrades to Python.
+            if force or path == "-":
+                raise
+            logging.getLogger("sqlfluff").warning(
+                "Rust engine failed (%s); falling back to the Python path.", err
+            )
+            results = None
+
+        if results is not None:
+            parsed_strings_dict = [
+                {"filepath": d["fname"], "segments": d["segments"]} for d in results
+            ]
+            # The violations in `results` have already been filtered against
+            # the `ignore`/`warnings` config settings Rust-side (mirroring
+            # `_get_filtered_parse_violations`), so raw counts drive the exit
+            # code. Inline `noqa` comments are not yet honored on this path.
+            violations_count = sum(
+                len(d["templater_violations"])
+                + len(d["lex_errors"])
+                + len(d["parse_errors"])
+                for d in results
+            )
+            if format == FormatType.yaml.value:
+                yaml.add_representer(str, quoted_presenter)
+                file_output = yaml.dump(
+                    parsed_strings_dict, sort_keys=False, allow_unicode=True
+                )
+            elif format == FormatType.json.value:
+                file_output = json.dumps(parsed_strings_dict)
+            else:
+                file_output = ""
+            dump_file_payload(write_output, file_output)
+            if violations_count > 0 and not nofail:
+                sys.exit(EXIT_FAIL)
+            else:
+                sys.exit(EXIT_SUCCESS)
+
     t0 = time.monotonic()
 
     # handle stdin if specified via lone '-'
@@ -1710,7 +1961,6 @@ def parse(
             bench,
             code_only,
             total_time,
-            verbose,
             parsed_strings,
             lambda parsed_string: _get_filtered_parse_violations(
                 parsed_string, lnt, allowed_rules_ref_map_cache
@@ -1776,6 +2026,7 @@ def render(
     logger: Optional[logging.Logger] = None,
     extra_config_path: Optional[str] = None,
     ignore_local_config: bool = False,
+    stdin_filename: Optional[str] = None,
     **kwargs,
 ) -> None:
     """Render SQL files and just spit out the result.
@@ -1811,18 +2062,83 @@ def render(
             raw_sql = sys.stdin.read()
             fname = "stdin"
             file_config = lnt.config
+            if stdin_filename:
+                file_config = file_config.make_child_from_path(
+                    stdin_filename, require_dialect=False
+                )
         else:
-            raw_sql, file_config, _ = lnt.load_raw_file_and_config(path, lnt.config)
+            try:
+                raw_sql, file_config, _ = lnt.load_raw_file_and_config(path, lnt.config)
+            except SQLFluffSkipFile as skip_file_err:
+                skip_file_err.log(logging.getLogger("sqlfluff"))
+                # The byte limit is checked against the file's own config (see
+                # `Linter.load_raw_file_and_config`), so resolve the same
+                # file-level config to decide whether the skip should fail.
+                # Inline config can't apply here: the file is never read.
+                skip_config = lnt.config.make_child_from_path(
+                    path, require_dialect=False
+                )
+                sys.exit(
+                    EXIT_FAIL
+                    if skip_config.get("large_file_skip_fail")
+                    else EXIT_SUCCESS
+                )
             fname = path
 
-        # Get file specific config
-        file_config.process_raw_file_for_config(raw_sql, fname)
-        rendered = lnt.render_string(raw_sql, fname, file_config, "utf8")
+        # EXPERIMENTAL: let Rust drive the render (file reading + templater
+        # dispatch). It returns the same Python `TemplatedFile` objects, so the
+        # downstream print path is unchanged; on failure under `auto` we fall
+        # back to the Python render.
+        rendered: Any = None
+        if _use_rust_engine(c, None):  # pragma: no cover
+            from types import SimpleNamespace
+
+            import sqlfluffrs
+
+            force = str(c.get("use_rust_engine")) in ("True", "true", "1")
+            try:
+                _r = sqlfluffrs.engine_render_string(
+                    raw_sql, fname, file_config, formatter
+                )
+                rendered = SimpleNamespace(
+                    templated_variants=_r["templated_variants"],
+                    templater_violations=_r["templater_violations"],
+                )
+            except SQLFluffUserError as err:
+                # Mirror PathAndUserErrorHandler: report cleanly, no traceback.
+                click.echo(
+                    "\nUser Error: " + formatter.colorize(str(err), Color.red),
+                    err=True,
+                )
+                sys.exit(EXIT_ERROR)
+            except Exception as err:  # noqa: BLE001
+                if force:
+                    raise
+                logging.getLogger("sqlfluff").warning(
+                    "Rust engine failed (%s); falling back to the Python path.",
+                    err,
+                )
+                rendered = None
+
+        if rendered is None:
+            # Get file specific config
+            file_config.process_raw_file_for_config(raw_sql, fname)
+            rendered = lnt.render_string(raw_sql, fname, file_config, "utf8")
 
         if rendered.templater_violations:
             for v in rendered.templater_violations:
                 click.echo(formatter.format_violation(v))
             sys.exit(EXIT_FAIL)
+        elif not rendered.templated_variants:
+            # The input can be skipped without raising (e.g. when it is over
+            # `large_file_skip_char_limit`). The linter logs the reason
+            # and returns no variants, so follow the same exit code
+            # policy as `lint` rather than indexing an empty list. The skip is
+            # decided using the file's own config (including inline
+            # directives), so read `large_file_skip_fail` from there too.
+            sys.exit(
+                EXIT_FAIL if file_config.get("large_file_skip_fail") else EXIT_SUCCESS
+            )
         else:
             _num_variants = len(rendered.templated_variants)
             if _num_variants > 1:

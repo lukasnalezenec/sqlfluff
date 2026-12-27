@@ -8,11 +8,12 @@ from unittest.mock import call, patch
 
 import pytest
 
-from sqlfluff.core import FluffConfig
+from sqlfluff.core import FluffConfig, Linter
 from sqlfluff.core.config import (
     clear_config_caches,
     load_config_at_path,
     load_config_file,
+    load_config_resource,
     load_config_string,
     load_config_up_to_path,
 )
@@ -22,6 +23,9 @@ from sqlfluff.core.config.loader import (
 )
 from sqlfluff.core.config.toml import _format_toml_parse_error
 from sqlfluff.core.errors import SQLFluffUserError
+from sqlfluff.core.helpers.dict import nested_combine
+from sqlfluff.core.templaters.jinja import JinjaTemplater
+from sqlfluff.core.templaters.python import PythonTemplater
 
 # tomllib is only in the stdlib from 3.11+
 if sys.version_info >= (3, 11):
@@ -37,8 +41,10 @@ config_a = {
 
 @pytest.fixture
 def mock_xdg_home(monkeypatch):
-    """Sets the XDG_CONFIG_HOME variable."""
-    monkeypatch.setenv("XDG_CONFIG_HOME", "~/.config/my/special/path")
+    """Sets the XDG_CONFIG_HOME variable which must be an absolute path."""
+    monkeypatch.setenv(
+        "XDG_CONFIG_HOME", os.path.expanduser("~/.config/my/special/path")
+    )
 
 
 def test__config__load_file_dir():
@@ -75,6 +81,61 @@ def test__config__load_file_missing_extra():
             os.path.join("test", "fixtures", "config", "inheritance_a", "testing.sql"),
             extra_config_path="non/existent/path",
         )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test__config__load_ini_utf8(tmp_path, cp949_locale, encoding):
+    """Test that ini config files are read as UTF-8, whatever the locale.
+
+    They used to be read in the locale encoding, which on Windows either
+    raised a ``UnicodeDecodeError`` or silently mangled the values.
+    """
+    (tmp_path / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\n"
+        "[sqlfluff:templater:jinja:context]\n# 주문 테이블\ntable_name = 주문\n",
+        encoding=encoding,
+    )
+
+    try:
+        cfg = load_config_at_path(str(tmp_path))
+    finally:
+        clear_config_caches()
+
+    assert cfg == {
+        "core": {"dialect": "ansi"},
+        "templater": {"jinja": {"context": {"table_name": "주문"}}},
+    }
+
+
+def test__config__load_ini_not_utf8(tmp_path):
+    """Test that an ini config file in another encoding is a user error."""
+    (tmp_path / ".sqlfluff").write_bytes(
+        "[sqlfluff]\n# 사내 표준\ndialect = ansi\n".encode("cp949")
+    )
+
+    try:
+        with pytest.raises(SQLFluffUserError, match="not valid UTF-8"):
+            load_config_at_path(str(tmp_path))
+    finally:
+        clear_config_caches()
+
+
+def test__config__load_resource_utf8(tmp_path, monkeypatch, cp949_locale):
+    """Test that config bundled with a package is read as UTF-8 too."""
+    package = tmp_path / "utf8_config_package"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "default_config.cfg").write_text(
+        "[sqlfluff:templater:jinja:context]\ntable_name = 주문\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    try:
+        cfg = load_config_resource("utf8_config_package", "default_config.cfg")
+    finally:
+        clear_config_caches()
+
+    assert cfg == {"templater": {"jinja": {"context": {"table_name": "주문"}}}}
 
 
 def test__config__load_with_config_dir(tmp_path):
@@ -255,6 +316,26 @@ def test__config__load_placeholder_cfg():
     }
 
 
+def test__config__placeholder_regex_preserves_literal_quotes():
+    """A quoted custom regex only replaces the quoted positional parameters."""
+    config = FluffConfig.from_string(
+        "[sqlfluff]\n"
+        "dialect = ansi\n"
+        "templater = placeholder\n"
+        "[sqlfluff:templater:placeholder]\n"
+        "param_regex = '__[a-z]+__'\n"
+        "1 = 10\n"
+        "2 = 200\n"
+    )
+
+    parsed = Linter(config=config).parse_string(
+        "SELECT '__first__', __untouched__, '__second__';"
+    )
+    assert not parsed.violations
+    assert parsed.tree is not None
+    assert parsed.tree.raw == "SELECT 10, __untouched__, 200;"
+
+
 @patch("os.path.exists")
 @patch("os.listdir")
 @pytest.mark.skipif(sys.platform == "win32", reason="Not applicable on Windows")
@@ -373,6 +454,110 @@ def test__config__toml_list_config():
     assert cfg.get("rules") == ["LT03", "LT09"]
 
 
+@pytest.mark.parametrize("templater", ["jinja", "python", "dbt"])
+def test__config__toml_nested_template_context(tmp_path, templater):
+    """TOML context arrays retain their nested objects and scalar types."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.sqlfluff.core]\ndialect = "ansi"\nrules = [1, 2]\n'
+        f"[tool.sqlfluff.templater.{templater}]\n"
+        "ordinary_list = [1, 2]\n"
+        f"[tool.sqlfluff.templater.{templater}.context]\n"
+        'bundle = {metrics = [{name = "count", enabled = true, weight = 2}]}\n'
+        'values = [1, "123", true, [2, 3], {name = "nested"}]\n',
+        encoding="utf-8",
+    )
+    loaded = load_config_file(str(tmp_path), "pyproject.toml")
+    context = loaded["templater"][templater]["context"]
+    assert context["bundle"] == {
+        "metrics": [{"name": "count", "enabled": True, "weight": 2}]
+    }
+    assert context["values"] == [1, "123", True, [2, 3], {"name": "nested"}]
+    assert loaded["core"]["rules"] == ["1", "2"]
+    assert loaded["templater"][templater]["ordinary_list"] == ["1", "2"]
+    # Context dictionaries must remain mergeable across config files.
+    merged = nested_combine(
+        loaded, {"templater": {templater: {"context": {"bundle": {"extra": "kept"}}}}}
+    )
+    merged_context = merged["templater"][templater]["context"]
+    assert merged_context["bundle"] == {**context["bundle"], "extra": "kept"}
+
+
+@pytest.mark.parametrize(
+    "renderer,sql",
+    [
+        (
+            JinjaTemplater(),
+            "SELECT {% for m in bundle.selected_metrics %}"
+            "{{ m.definition }} AS {{ m.name }}{% endfor %}",
+        ),
+        (
+            PythonTemplater(),
+            "SELECT {bundle[selected_metrics][0][definition]} "
+            "AS {bundle[selected_metrics][0][name]}",
+        ),
+    ],
+    ids=["jinja", "python"],
+)
+def test__config__toml_ini_context_equivalence(tmp_path, renderer, sql):
+    """Both forms of the issue's config yield the same context and SQL."""
+    bundle = {
+        "safe_name": "test_metric",
+        "base_sql": "select 1",
+        "join_key": "user_id",
+        "selected_metrics": [{"name": "logged_days", "definition": "COUNT(*)"}],
+    }
+    (tmp_path / ".sqlfluff").write_text(
+        f"[sqlfluff]\ntemplater = {renderer.name}\ndialect = snowflake\n"
+        f"[sqlfluff:templater:{renderer.name}:context]\nbundle = {bundle!r}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.sqlfluff.core]\ntemplater = "{renderer.name}"\ndialect = "snowflake"\n'
+        f"[tool.sqlfluff.templater.{renderer.name}.context]\n"
+        "bundle = {safe_name = 'test_metric', base_sql = 'select 1', "
+        "join_key = 'user_id', selected_metrics = "
+        "[{name = 'logged_days', definition = 'COUNT(*)'}]}\n",
+        encoding="utf-8",
+    )
+    contexts = []
+    for filename in (".sqlfluff", "pyproject.toml"):
+        cfg = FluffConfig(load_config_file(str(tmp_path), filename))
+        contexts.append(renderer.get_context("test.sql", cfg))
+        rendered, violations = renderer.process(
+            in_str=sql, fname="test.sql", config=cfg
+        )
+        assert not violations
+        assert rendered.templated_str == "SELECT COUNT(*) AS logged_days"
+    assert contexts[0] == contexts[1]
+    assert contexts[0]["bundle"] == bundle
+
+
+@pytest.mark.parametrize("templater", ["jinja", "python", "dbt"])
+@pytest.mark.parametrize(
+    "literal,expected",
+    [
+        ("2026-09-12", "2026-09-12"),
+        ("12:34:56", "12:34:56"),
+        ("2026-09-12T12:34:56", "2026-09-12 12:34:56"),
+        ("2026-09-12T12:34:56Z", "2026-09-12 12:34:56+00:00"),
+    ],
+)
+def test__config__toml_context_temporal_values(tmp_path, templater, literal, expected):
+    """Temporal values normalize identically inside and outside context arrays."""
+    (tmp_path / "pyproject.toml").write_text(
+        f"[tool.sqlfluff.templater.{templater}.context]\n"
+        f"scalar = {literal}\n"
+        f"values = [{literal}, [{literal}], {{value = {literal}}}]\n"
+        f"bundle = {{values = [{literal}]}}\n",
+        encoding="utf-8",
+    )
+    loaded = load_config_file(str(tmp_path), "pyproject.toml")
+    context = loaded["templater"][templater]["context"]
+    assert context["scalar"] == expected
+    assert context["values"] == [expected, [expected], {"value": expected}]
+    assert context["bundle"] == {"values": [expected]}
+
+
 def test__config__load_toml_invalid_syntax(tmp_path):
     """Invalid TOML should raise a SQLFluff user error with location info."""
     pyproject_path = tmp_path / "pyproject.toml"
@@ -418,6 +603,26 @@ def test__config__load_toml_invalid_syntax(tmp_path):
     assert "UTF-8 BOM" not in message
 
 
+def test__config__load_ini_invalid_syntax(tmp_path):
+    """Invalid INI should raise a SQLFluff user error with the file path.
+
+    https://github.com/sqlfluff/sqlfluff/issues/9067
+    """
+    sqlfluff_path = tmp_path / ".sqlfluff"
+    sqlfluff_path.write_text("[sqlfluff\ndialect = ansi\n", encoding="utf-8")
+
+    try:
+        with pytest.raises(SQLFluffUserError) as exc_info:
+            load_config_file(str(tmp_path), ".sqlfluff")
+    finally:
+        clear_config_caches()
+        sqlfluff_path.unlink(missing_ok=True)
+
+    message = str(exc_info.value)
+    assert str(sqlfluff_path).replace("\\", "/") in message.replace("\\", "/")
+    assert "Failed to parse INI config file" in message
+
+
 def test__config__load_toml_utf8_bom_hint(tmp_path):
     """A UTF-8 BOM should surface a targeted configuration hint."""
     pyproject_path = tmp_path / "pyproject.toml"
@@ -439,6 +644,34 @@ def test__config__load_toml_utf8_bom_hint(tmp_path):
     assert "UTF-8 without BOM" in message
     assert "line 1" in message
     assert "column 1" in message
+
+
+def test__config__load_toml_non_table_rules(tmp_path):
+    """A `rules` value that isn't a table should raise a SQLFluffUserError.
+
+    Regression test: a `pyproject.toml` with `rules` set directly under
+    `[tool.sqlfluff]` (mirroring the `.sqlfluff` ini `rules = all` syntax,
+    rather than the required `[tool.sqlfluff.rules.<rule_name>]` tables)
+    used to raise a bare, uncaught ``AssertionError`` instead of the
+    ``SQLFluffUserError`` every other malformed config case produces.
+    """
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_text(
+        '[tool.sqlfluff]\ndialect = "ansi"\nrules = "all"\n',
+        encoding="utf-8",
+    )
+
+    try:
+        with pytest.raises(SQLFluffUserError) as exc_info:
+            load_config_file(str(tmp_path), "pyproject.toml")
+    finally:
+        clear_config_caches()
+        pyproject_path.unlink(missing_ok=True)
+
+    message = str(exc_info.value)
+    assert str(pyproject_path).replace("\\", "/") in message.replace("\\", "/")
+    assert "invalid `rules` value" in message
+    assert "'all'" in message
 
 
 def test__config__format_toml_parse_error_regex_location() -> None:

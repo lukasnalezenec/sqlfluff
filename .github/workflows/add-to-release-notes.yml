@@ -12,6 +12,6 @@ jobs:
     if: github.repository == 'sqlfluff/sqlfluff'
     steps:
     - name: Update release notes
-      uses: release-drafter/release-drafter@v6
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea  # v7.11.0
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}

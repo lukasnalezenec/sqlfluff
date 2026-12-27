@@ -70,6 +70,12 @@ DESC EXTERNAL TABLE my_table TYPE = COLUMNS;
 DESCRIBE EXTERNAL TABLE my_table TYPE = STAGE;
 DESC EXTERNAL TABLE my_table TYPE = STAGE;
 
+DESCRIBE EVENT TABLE my_events;
+DESC EVENT TABLE my_events;
+
+DESCRIBE ICEBERG TABLE my_iceberg_table;
+DESC ICEBERG TABLE my_iceberg_table;
+
 DESCRIBE VIEW my_view;
 DESC VIEW my_view;
 
@@ -122,3 +128,7 @@ DESC PASSWORD POLICY password_policy_prod_1;
 DESCRIBE CORTEX SEARCH SERVICE mysvc;
 
 DESC CORTEX SEARCH SERVICE mysvc;
+
+DESCRIBE DYNAMIC TABLE my_dynamic_table;
+
+DESC DYNAMIC TABLE mydb.myschema.my_dynamic_table;

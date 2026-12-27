@@ -1,7 +1,7 @@
 //! Table-Driven Grammar Instruction Format
 //!
 //! This module defines the compact instruction format for representing SQL grammars
-//! in a table-driven parser. Instead of Arc<Grammar> trees, we use flat arrays of
+//! in a table-driven parser. Instead of `Arc<Grammar>` trees, we use flat arrays of
 //! GrammarInst structs indexed by u32 IDs.
 //!
 //! # Memory Comparison
@@ -53,6 +53,7 @@ pub enum GrammarVariant {
     Missing = 16,
     Token = 17,
     PrecededBy = 18,
+    StandaloneLine = 19,
 }
 
 // /// Parse mode for grammar matching (1 byte)
@@ -176,7 +177,7 @@ impl GrammarFlags {
 
 /// Compact grammar instruction (20 bytes)
 ///
-/// Replaces Arc<Grammar> with a flat, indexable structure.
+/// Replaces `Arc<Grammar>` with a flat, indexable structure.
 /// All fields carefully packed to minimize size while maintaining alignment.
 ///
 /// # Memory Layout (20 bytes total)
@@ -374,7 +375,11 @@ impl fmt::Display for GrammarInst {
 /// Newtype wrapper for grammar instruction IDs
 ///
 /// Provides type safety when indexing into GRAMMAR_TABLE.
+/// `repr(transparent)` guarantees identical layout to `u32`, which
+/// `GrammarContext::children_ids_slice` relies on for its `&[u32]` ->
+/// `&[GrammarId]` cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct GrammarId(pub u32);
 
 impl GrammarId {

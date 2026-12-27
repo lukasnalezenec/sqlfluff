@@ -1,7 +1,7 @@
 """The code for the Lexer."""
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any, NamedTuple, Optional, Union
 from uuid import UUID, uuid4
 
@@ -152,6 +152,19 @@ class StringLexer:
         self.subdivider = subdivider
         self.trim_post_subdivide = trim_post_subdivide
         self.segment_kwargs = segment_kwargs or {}
+        # Guard against the recurring `trim_start="--"` / `trim_chars="'"` typo.
+        # These must be tuples/lists of whole sequences to strip: a bare str
+        # silently means "strip each of these characters" in Python, and the
+        # Rust codegen (utils/build_lexers.py) char-splits it into per-character
+        # entries, so the two engines diverge on what a token trims to. Fail
+        # loudly at construction instead of shipping that divergence.
+        for _key in ("trim_start", "trim_chars"):
+            _val = self.segment_kwargs.get(_key)
+            if isinstance(_val, str):
+                raise TypeError(
+                    f"{name}: segment_kwargs[{_key!r}] must be a tuple/list of "
+                    f"strings, not a bare str ({_val!r}); write ({_val!r},)."
+                )
         self.__post_init__()
 
     def __repr__(self) -> str:
@@ -769,6 +782,39 @@ class PyLexer:
             str_buff = str(template)
 
         # Lex the string to get a tuple of LexedElement
+        element_buffer = self.lex_elements(str_buff)
+
+        # Map tuple LexedElement to list of TemplateElement.
+        # This adds the template_slice to the object.
+        templated_buffer = self.map_template_slices(element_buffer, template)
+
+        # Turn lexed elements into segments.
+        segments: tuple[RawSegment, ...] = self.elements_to_segments(
+            templated_buffer, template
+        )
+
+        # Generate any violations
+        violations: list[SQLLexError] = self.violations_from_segments(segments)
+
+        return segments, violations
+
+    def lex_elements(self, str_buff: str) -> list[LexedElement]:
+        """Lex a string into elements.
+
+        A dialect for scripts run through a command-line client (see
+        `ClientCommandRules`) is lexed with the client's state. Any other is
+        lexed by its matchers alone.
+        """
+        rules = self.config.get("dialect_obj").client_commands
+        if rules:
+            # Imported here: the module imports this one.
+            from sqlfluff.core.parser.client_commands import ClientScriptLexer
+
+            client_lexer = ClientScriptLexer(
+                rules, self.lexer_matchers, self.last_resort_lexer
+            )
+            return client_lexer.lex(str_buff)
+
         element_buffer: list[LexedElement] = []
         while True:
             res = self.lex_match(str_buff, self.lexer_matchers)
@@ -788,20 +834,7 @@ class PyLexer:
                 element_buffer += resort_res.elements
             else:  # pragma: no cover TODO?
                 break
-
-        # Map tuple LexedElement to list of TemplateElement.
-        # This adds the template_slice to the object.
-        templated_buffer = self.map_template_slices(element_buffer, template)
-
-        # Turn lexed elements into segments.
-        segments: tuple[RawSegment, ...] = self.elements_to_segments(
-            templated_buffer, template
-        )
-
-        # Generate any violations
-        violations: list[SQLLexError] = self.violations_from_segments(segments)
-
-        return segments, violations
+        return element_buffer
 
     def elements_to_segments(
         self, elements: list[TemplateElement], templated_file: TemplatedFile
@@ -897,7 +930,9 @@ class PyLexer:
 try:
     from sqlfluffrs import RsLexer, RsToken
 
-    def get_segment_type_map(base_class: type) -> dict[str, type[RawSegment]]:
+    def get_segment_type_map(
+        base_class: type[RawSegment],
+    ) -> dict[str, type[RawSegment]]:
         """Dynamically create a map of segment types to their subclasses."""
         segment_map = {}
         for subclass in base_class.__subclasses__():
@@ -914,19 +949,78 @@ try:
     # Dynamically generate the segment_types map
     segment_types = get_segment_type_map(RawSegment)
 
+    _LEX_KIND_RAW = 0
+    _LEX_KIND_META = 1
+    _LEX_KIND_TEMPLATE = 2
+    _LEX_KIND_CUSTOM = 3
+
+    _RAW_FROM_RSTOKEN = getattr(RawSegment.from_rstoken, "__func__", None)
+    _META_FROM_RSTOKEN = getattr(MetaSegment.from_rstoken, "__func__", None)
+    _TEMPLATE_FROM_RSTOKEN = getattr(TemplateSegment.from_rstoken, "__func__", None)
+
+    def _classify_lex_segment(cls: type[RawSegment]) -> int:
+        """Classify a lexer segment class for Rust batch materialization."""
+        if (
+            cls.__new__ is not object.__new__
+            or cls.__setattr__ is not RawSegment.__setattr__
+            or cls.normalize is not RawSegment.normalize
+            or cls.raw is not RawSegment.raw
+        ):
+            return _LEX_KIND_CUSTOM
+        cls_init: Any = cls.__init__
+        from_rs = getattr(cls.from_rstoken, "__func__", None)
+        if cls_init is RawSegment.__init__ and from_rs is _RAW_FROM_RSTOKEN:
+            return _LEX_KIND_RAW
+        if (
+            cls_init is MetaSegment.__init__
+            and from_rs is _META_FROM_RSTOKEN
+            and cls._default_raw == ""
+        ):
+            return _LEX_KIND_META
+        if (
+            cls_init is TemplateSegment.__init__
+            and from_rs is _TEMPLATE_FROM_RSTOKEN
+            and cls._default_raw == ""
+        ):
+            return _LEX_KIND_TEMPLATE
+        return _LEX_KIND_CUSTOM
+
+    _segment_type_cache: tuple[
+        dict[str, type[RawSegment]],
+        dict[str, tuple[type[RawSegment], int]],
+    ] = (
+        dict(segment_types),
+        {k: (cls, _classify_lex_segment(cls)) for k, cls in segment_types.items()},
+    )
+
+    def _get_segment_type_entries() -> dict[str, tuple[type[RawSegment], int]]:
+        """Return classified segment_types, refreshing if segment_types mutated."""
+        global _segment_type_cache
+        snapshot, entries = _segment_type_cache
+        if segment_types != snapshot:
+            new_snapshot = dict(segment_types)
+            new_entries = {
+                k: (cls, _classify_lex_segment(cls)) for k, cls in new_snapshot.items()
+            }
+            _segment_type_cache = (new_snapshot, new_entries)
+            return new_entries
+        return entries
+
     class PyRsLexer(RsLexer):
         """A wrapper around the sqlfluffrs lexer."""
 
         @staticmethod
         def _tokens_to_segments(
-            tokens: list["RsToken"], py_template: TemplatedFile
+            tokens: Sequence["RsToken"], py_template: TemplatedFile
         ) -> tuple[BaseSegment, ...]:
             """Convert tokens to segments."""
-            return tuple(
-                segment_types.get(token.type, RawSegment).from_rstoken(
-                    token, py_template
-                )
-                for token in tokens
+            return RsLexer.tokens_to_segments(
+                tokens,
+                py_template,
+                _get_segment_type_entries(),
+                RawSegment,
+                PositionMarker,
+                object.__new__,
             )
 
         def lex(
@@ -935,16 +1029,19 @@ try:
             """Take a string or TemplatedFile and return segments."""
             lexer_logger.info("Lexing file using RsLexer.")
             tokens, errors = self._lex(raw)
-            first_token = tokens[0]
-            assert first_token
-            template = first_token.pos_marker.templated_file
-            py_template = TemplatedFile(
-                template.source_str,
-                template.fname,
-                template.templated_str,
-                template.sliced_file,  # type: ignore
-                template.raw_sliced,  # type: ignore
-            )
+            if isinstance(raw, TemplatedFile):
+                py_template = raw
+            else:
+                first_token = tokens[0]
+                assert first_token
+                template = first_token.pos_marker.templated_file
+                py_template = TemplatedFile(
+                    template.source_str,
+                    template.fname,
+                    template.templated_str,
+                    template.sliced_file,  # type: ignore
+                    template.raw_sliced,  # type: ignore
+                )
 
             return (
                 self._tokens_to_segments(tokens, py_template),

@@ -3,7 +3,7 @@
 # computed by SQLFluff when running the tests. Please run
 # `python test/generate_parse_fixture_yml.py`  to generate them after adding or
 # altering SQL files.
-_hash: 2d90ff90e34181f6d5c7eda872c6ad20f6e397214b53e9f53306eb38f82f5e7b
+_hash: 7d327dfe3ce4057ec099a6994641a5a889b0685dac74e0e9fcef8b39ceb3cedb
 file:
 - statement:
     describe_statement:
@@ -412,6 +412,38 @@ file:
 - statement:
     describe_statement:
     - keyword: DESCRIBE
+    - keyword: EVENT
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: my_events
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESC
+    - keyword: EVENT
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: my_events
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESCRIBE
+    - keyword: ICEBERG
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: my_iceberg_table
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESC
+    - keyword: ICEBERG
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: my_iceberg_table
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESCRIBE
     - keyword: VIEW
     - table_reference:
         naked_identifier: my_view
@@ -712,4 +744,24 @@ file:
     - keyword: SERVICE
     - object_reference:
         naked_identifier: mysvc
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESCRIBE
+    - keyword: DYNAMIC
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: my_dynamic_table
+- statement_terminator: ;
+- statement:
+    describe_statement:
+    - keyword: DESC
+    - keyword: DYNAMIC
+    - keyword: TABLE
+    - table_reference:
+      - naked_identifier: mydb
+      - dot: .
+      - naked_identifier: myschema
+      - dot: .
+      - naked_identifier: my_dynamic_table
 - statement_terminator: ;

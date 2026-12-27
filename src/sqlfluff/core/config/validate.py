@@ -17,6 +17,7 @@ ALLOWABLE_LAYOUT_CONFIG_KEYS = (
 )
 
 ALLOWABLE_IMPLICIT_INDENTS_VALUES = ("forbid", "allow", "require")
+ALLOWABLE_LIST_WRAPPING_VALUES = ("one_per_line", "fill")
 
 
 def _validate_layout_config(config: ConfigMappingType, logging_reference: str) -> None:
@@ -87,6 +88,21 @@ def _validate_layout_config(config: ConfigMappingType, logging_reference: str) -
                     )
 
 
+def _get_section_dict(
+    config: ConfigMappingType, section_name: str, logging_reference: str
+) -> ConfigMappingType:
+    """Return a config section dict, or raise a user error if it is not a dict."""
+    if section_name not in config:
+        return {}
+    section = config[section_name]
+    if not isinstance(section, dict):
+        raise SQLFluffUserError(
+            f"Config file {logging_reference!r} set an invalid `{section_name}` "
+            f"value: {section!r}. Expected a section rather than a value."
+        )
+    return section
+
+
 def _validate_indentation_config(
     config: ConfigMappingType, logging_reference: str
 ) -> None:
@@ -94,13 +110,11 @@ def _validate_indentation_config(
 
     We check for valid values for enum-like config options.
     """
-    indentation_section = config.get("indentation", {})
+    indentation_section = _get_section_dict(config, "indentation", logging_reference)
     if not indentation_section:
         return None
 
     # Validate implicit_indents enum value
-    # indentation_section should be a dict, but we need to type check
-    assert isinstance(indentation_section, dict)
     implicit_indents = indentation_section.get("implicit_indents")
     if implicit_indents is not None:
         if implicit_indents not in ALLOWABLE_IMPLICIT_INDENTS_VALUES:
@@ -108,6 +122,17 @@ def _validate_indentation_config(
                 f"Config file {logging_reference!r} set an invalid value for "
                 f"`implicit_indents`: {implicit_indents!r}. "
                 f"Valid options are: {', '.join(ALLOWABLE_IMPLICIT_INDENTS_VALUES)}. "
+                "See https://docs.sqlfluff.com/en/stable/perma/configuration.html "
+                "for more details."
+            )
+
+    list_wrapping = indentation_section.get("list_wrapping")
+    if list_wrapping is not None:
+        if list_wrapping not in ALLOWABLE_LIST_WRAPPING_VALUES:
+            raise SQLFluffUserError(
+                f"Config file {logging_reference!r} set an invalid value for "
+                f"`list_wrapping`: {list_wrapping!r}. "
+                f"Valid options are: {', '.join(ALLOWABLE_LIST_WRAPPING_VALUES)}. "
                 "See https://docs.sqlfluff.com/en/stable/perma/configuration.html "
                 "for more details."
             )
@@ -121,12 +146,8 @@ def _validate_max_parse_depth_config(
     The parser convention is that ``0`` disables the limit. We also normalize
     missing/None values to ``0`` so parser code can rely on an integer.
     """
-    core_section = config.get("core", {})
-    if not core_section:
-        return None
-
-    assert isinstance(core_section, dict)
-    if "max_parse_depth" not in core_section:
+    core_section = _get_section_dict(config, "core", logging_reference)
+    if not core_section or "max_parse_depth" not in core_section:
         return None
 
     max_parse_depth = core_section.get("max_parse_depth")
@@ -159,12 +180,8 @@ def _validate_max_parse_nodes_config(
     The parser convention is that ``0`` disables the limit. We also normalize
     missing/None values to ``0`` so parser code can rely on an integer.
     """
-    core_section = config.get("core", {})
-    if not core_section:
-        return None
-
-    assert isinstance(core_section, dict)
-    if "max_parse_nodes" not in core_section:
+    core_section = _get_section_dict(config, "core", logging_reference)
+    if not core_section or "max_parse_nodes" not in core_section:
         return None
 
     max_parse_nodes = core_section.get("max_parse_nodes")
@@ -199,12 +216,8 @@ def _validate_int_config(
     a clean ``SQLFluffUserError`` rather than being allowed to reach numeric-use
     sites and crash with an opaque ``TypeError``.
     """
-    core_section = config.get("core", {})
-    if not core_section:
-        return None
-
-    assert isinstance(core_section, dict)
-    if key not in core_section:
+    core_section = _get_section_dict(config, "core", logging_reference)
+    if not core_section or key not in core_section:
         return None
 
     value = core_section.get(key)
@@ -219,6 +232,35 @@ def _validate_int_config(
             f"Config file {logging_reference!r} set an invalid value for "
             f"`{key}`: {value!r}. This value must be an integer of at least "
             f"{minimum}."
+        )
+
+
+def _validate_encoding_config(
+    config: ConfigMappingType, logging_reference: str
+) -> None:
+    """Validate that the core ``encoding`` is ``autodetect`` or a text encoding.
+
+    Otherwise the value is only used when ``open()`` reads each file, where an
+    unknown codec crashes the run with an uncaught ``LookupError``.
+    """
+    core_section = _get_section_dict(config, "core", logging_reference)
+    if not core_section or "encoding" not in core_section:
+        return None
+
+    value = core_section["encoding"]
+    # `encoding = none` loads as None, which open() takes as the locale default.
+    if value in (None, "autodetect"):
+        return None
+
+    try:
+        # Unlike codecs.lookup, this also rejects non-text codecs like rot13,
+        # which open() refuses too.
+        "".encode(value)  # type: ignore[arg-type]
+    except (LookupError, TypeError, UnicodeError):
+        raise SQLFluffUserError(
+            f"Config file {logging_reference!r} set an invalid value for "
+            f"`encoding`: {value!r}. This value must be `autodetect` or the "
+            "name of a text encoding known to Python."
         )
 
 
@@ -248,3 +290,5 @@ def validate_config_dict(config: ConfigMappingType, logging_reference: str) -> N
     # Validate other core integer limits which have no disable sentinel.
     _validate_int_config(config, "render_variant_limit", 1, logging_reference)
     _validate_int_config(config, "runaway_limit", 1, logging_reference)
+    # Validate the file encoding.
+    _validate_encoding_config(config, logging_reference)

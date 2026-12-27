@@ -3,17 +3,17 @@
 # computed by SQLFluff when running the tests. Please run
 # `python test/generate_parse_fixture_yml.py`  to generate them after adding or
 # altering SQL files.
-_hash: 9a7766255c90ab88dcc9d44928c5bf5ab43d8ae32ab648efc893f5ef1f8d7ba0
+_hash: 109dda1a0a592652771dad669a38b42c18f5ec5ce36bb72711afb36689ec96d2
 file:
 - statement:
     magic_cell_segment:
-      magic_start: "-- MAGIC %md\n"
+      magic_start: -- MAGIC %md
       magic_line: '-- MAGIC # Dummy Notebook'
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     magic_cell_segment:
       magic_single_line: -- MAGIC %run ./Notebook
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     select_statement:
       select_clause:

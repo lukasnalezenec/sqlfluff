@@ -3,7 +3,9 @@
 from typing import Optional
 
 from sqlfluff.core.parser import (
+    BracketedSegment,
     KeywordSegment,
+    NewlineSegment,
     SymbolSegment,
     WhitespaceSegment,
     WordSegment,
@@ -30,6 +32,17 @@ class FunctionContentsSegment(BaseSegment):
     """
 
     type = "function_contents"
+
+
+def _indent(context: RuleContext) -> list[BaseSegment]:
+    """Whitespace up to the column where the CASE expression starts."""
+    assert context.segment.pos_marker
+    line_no, line_pos = context.segment.pos_marker.working_loc
+    line = context.parent_stack[0].raw.split("\n")[line_no - 1]
+    before = line[: line_pos - 1]
+    if not before:
+        return []
+    return [WhitespaceSegment(before if before.isspace() else " " * len(before))]
 
 
 class Rule_ST02(BaseRule):
@@ -131,6 +144,17 @@ class Rule_ST02(BaseRule):
                 WhitespaceSegment(),
             ]
             edits = not_edits + edits
+            # Keep NOT local to the CASE when other expression operands follow.
+            if sum(s.is_code for s in context.parent_stack[-1].segments) > 1:
+                start = SymbolSegment("(", type="start_bracket")
+                end = SymbolSegment(")", type="end_bracket")
+                edits = [
+                    BracketedSegment(
+                        segments=(start, *edits, end),
+                        start_bracket=(start,),
+                        end_bracket=(end,),
+                    )
+                ]
 
         fixes = [
             LintFix.replace(
@@ -143,19 +167,93 @@ class Rule_ST02(BaseRule):
     @staticmethod
     def _column_only_fix_list(
         context: RuleContext,
-        column_reference_segment: BaseSegment,
+        replacement_segment: BaseSegment,
     ) -> list[LintFix]:
-        """Generate list of fixes to reduce CASE statement to a single column."""
+        """Generate fixes to reduce CASE to the complete matched expression."""
         fixes = [
             LintFix.replace(
                 context.segment,
-                [column_reference_segment],
+                [replacement_segment],
             )
         ]
         return fixes
 
+    @staticmethod
+    def _segment_identity(segment: BaseSegment) -> tuple[object, ...]:
+        """Build a dialect-aware identity while preserving segment boundaries."""
+        if segment.segments:
+            return (
+                segment.get_type(),
+                tuple(
+                    Rule_ST02._segment_identity(child)
+                    for child in segment.segments
+                    if not child.is_whitespace and not child.is_meta
+                ),
+            )
+        return segment.get_type(), segment.raw_normalized()
+
+    @staticmethod
+    def _expression_identity(
+        expression: BaseSegment,
+    ) -> tuple[tuple[object, ...], ...]:
+        """Build identity for an expression's non-whitespace top-level segments."""
+        return tuple(
+            Rule_ST02._segment_identity(segment)
+            for segment in expression.segments
+            if not segment.is_whitespace and not segment.is_meta
+        )
+
     def _eval(self, context: RuleContext) -> Optional[LintResult]:
         """Unnecessary CASE statement."""
+        result = self._find_unnecessary_case(context)
+        if result and result.fixes:
+            result.fixes = [self._keep_comments(context, result.fixes[0])]
+        return result
+
+    @staticmethod
+    def _keep_comments(context: RuleContext, fix: LintFix) -> LintFix:
+        """Put the comments of the CASE that the fix drops before its edit.
+
+        The fix replaces the whole CASE expression, so a comment that isn't
+        inside one of the parts it reuses, like the condition, would be lost.
+        """
+        assert fix.edit is not None
+        case_expression = context.segment
+        # The fix holds copies of the parts it reuses, which keep the source
+        # positions of what's inside them.
+        kept = {
+            raw.pos_marker.source_slice.start
+            for segment in fix.edit
+            for raw in segment.raw_segments
+            if raw.is_comment and raw.pos_marker
+        }
+        comments: list[BaseSegment] = []
+        # Whether we're inside a block comment over several lines, which comes
+        # as several pieces, with the newlines between them.
+        in_block = False
+        for raw in case_expression.raw_segments:
+            assert raw.pos_marker
+            if in_block:
+                comments.append(raw)
+                if raw.is_comment and raw.raw.endswith("*/"):
+                    in_block = False
+                    comments.append(WhitespaceSegment())
+            elif raw.is_comment and raw.pos_marker.source_slice.start not in kept:
+                comments.append(raw)
+                if raw.is_type("block_comment") and not raw.raw.endswith("*/"):
+                    in_block = True
+                # A line comment ends at the end of its line, so the CASE's
+                # replacement goes on the next line, where the CASE started.
+                elif raw.is_type("inline_comment"):
+                    comments += [NewlineSegment(), *_indent(context)]
+                else:
+                    comments.append(WhitespaceSegment())
+        if not comments:
+            return fix
+        return LintFix.replace(fix.anchor, comments + fix.edit)
+
+    def _find_unnecessary_case(self, context: RuleContext) -> Optional[LintResult]:
+        """Find an unnecessary CASE expression, and the fix to remove it."""
         # Look for CASE expression.
         if context.segment.segments[0].raw_upper == "CASE":
             # Find all 'WHEN' clauses and the optional 'ELSE' clause.
@@ -172,18 +270,32 @@ class Rule_ST02(BaseRule):
                 if child.is_type("expression"):
                     return None
 
-            # Can't fix if multiple WHEN clauses.
-            if len(when_clauses) > 1:
+            # Can't fix if there is not exactly one WHEN clause.
+            if len(when_clauses) != 1:
                 return None
 
-            # Find condition and then expressions.
-            condition_expression = when_clauses.children(sp.is_type("expression"))[0]
-            then_expression = when_clauses.children(sp.is_type("expression"))[1]
+            # Find condition, then, and optional else expressions. Procedural
+            # CASE statements (e.g. Oracle PL/SQL) contain statements rather
+            # than expressions in WHEN/ELSE clauses and cannot be reduced.
+            when_expressions = when_clauses.children(sp.is_type("expression"))
+            else_expressions = (
+                else_clauses.children(sp.is_type("expression"))
+                if else_clauses
+                else None
+            )
+            if len(when_expressions) < 2 or (
+                else_expressions is not None and not else_expressions
+            ):
+                return None
+            condition_expression = when_expressions[0]
+            then_expression = when_expressions[1]
+            else_expression: Optional[BaseSegment] = (
+                else_expressions[0] if else_expressions else None
+            )
 
             # Method 1: Check if THEN/ELSE expressions are both Boolean and can
             # therefore be reduced.
-            if else_clauses:
-                else_expression = else_clauses.children(sp.is_type("expression"))[0]
+            if else_expression is not None:
                 upper_bools = ["TRUE", "FALSE"]
                 if (
                     (then_expression.raw_upper in upper_bools)
@@ -227,41 +339,76 @@ class Rule_ST02(BaseRule):
                     .children(sp.is_type("column_reference"))
                     .get()
                 )
-                array_accessor_segment = (
-                    Segments(condition_expression)
-                    .children(sp.is_type("array_accessor"))
-                    .get()
-                )
-
                 # Return None if none found (this condition does not apply to functions)
                 if not column_reference_segment:
                     return None
 
-                if array_accessor_segment:
-                    column_reference_segment_raw_upper = (
-                        column_reference_segment.raw_upper
-                        + array_accessor_segment.raw_upper
-                    )
-                else:
-                    column_reference_segment_raw_upper = (
-                        column_reference_segment.raw_upper
-                    )
+                is_segment_index = next(
+                    index
+                    for index, segment in enumerate(condition_expression.segments)
+                    if segment.raw_upper == "IS"
+                )
+                condition_operand_segments = tuple(
+                    segment
+                    for segment in condition_expression.segments[:is_segment_index]
+                    if not segment.is_whitespace and not segment.is_meta
+                )
+                if not condition_operand_segments or any(
+                    not segment.is_type("column_reference", "array_accessor")
+                    for segment in condition_operand_segments
+                ):
+                    return None
 
-                if else_clauses:
-                    else_expression = else_clauses.children(sp.is_type("expression"))[0]
+                comparison_segments = tuple(
+                    segment
+                    for segment in condition_expression.segments[is_segment_index + 1 :]
+                    if not segment.is_whitespace and not segment.is_meta
+                )
+                if (
+                    len(comparison_segments) == 1
+                    and comparison_segments[0].raw_upper == "NULL"
+                ):
+                    is_not_prefix = False
+                elif (
+                    len(comparison_segments) == 2
+                    and comparison_segments[0].raw_upper == "NOT"
+                    and comparison_segments[1].raw_upper == "NULL"
+                ):
+                    is_not_prefix = True
+                else:
+                    return None
+
+                if any(
+                    child.is_code
+                    and (
+                        child.is_type("parameter")
+                        or not child.is_type("array_accessor", "symbol", "literal")
+                    )
+                    for segment in condition_operand_segments
+                    if segment.is_type("array_accessor")
+                    for child in segment.recursive_crawl_all()
+                ):
+                    return None
+
+                condition_operand_identity = tuple(
+                    self._segment_identity(segment)
+                    for segment in condition_operand_segments
+                )
+
+                if else_expression is not None:
                     # Check if we can reduce the CASE expression to a single coalesce
                     # function.
                     if (
                         not is_not_prefix
-                        and column_reference_segment_raw_upper
-                        == else_expression.raw_upper
+                        and condition_operand_identity
+                        == self._expression_identity(else_expression)
                     ):
                         coalesce_arg_1 = else_expression
                         coalesce_arg_2 = then_expression
                     elif (
                         is_not_prefix
-                        and column_reference_segment_raw_upper
-                        == then_expression.raw_upper
+                        and condition_operand_identity
+                        == self._expression_identity(then_expression)
                     ):
                         coalesce_arg_1 = then_expression
                         coalesce_arg_2 = else_expression
@@ -275,7 +422,7 @@ class Rule_ST02(BaseRule):
                             anchor=condition_expression,
                             fixes=self._column_only_fix_list(
                                 context,
-                                column_reference_segment,
+                                coalesce_arg_1,
                             ),
                             description="Unnecessary CASE statement. "
                             f"Just use column '{column_reference_segment.raw}'.",
@@ -291,7 +438,11 @@ class Rule_ST02(BaseRule):
                         description="Unnecessary CASE statement. "
                         "Use COALESCE function instead.",
                     )
-                elif column_reference_segment.raw_upper == then_expression.raw_upper:
+                elif (
+                    is_not_prefix
+                    and condition_operand_identity
+                    == self._expression_identity(then_expression)
+                ):
                     # Can just specify the column on it's own
                     # rather than using a COALESCE function.
                     # In this case no ELSE statement is equivalent to ELSE NULL.
@@ -299,7 +450,7 @@ class Rule_ST02(BaseRule):
                         anchor=condition_expression,
                         fixes=self._column_only_fix_list(
                             context,
-                            column_reference_segment,
+                            then_expression,
                         ),
                         description="Unnecessary CASE statement. "
                         f"Just use column '{column_reference_segment.raw}'.",

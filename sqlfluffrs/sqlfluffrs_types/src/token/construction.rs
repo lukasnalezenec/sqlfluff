@@ -2,10 +2,9 @@ use super::{config::TokenConfig, Token};
 use crate::{marker::PositionMarker, slice::Slice, templater::templatefile::TemplatedFile};
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use hashbrown::HashSet;
-use once_cell::sync::Lazy;
 use uuid::Uuid;
 
 impl Token {
@@ -23,7 +22,7 @@ impl Token {
             trim_start,
             trim_chars,
             quoted_value,
-            escape_replacement,
+            escape_replacements,
             casefold,
         } = config;
 
@@ -36,7 +35,7 @@ impl Token {
             is_meta: false,
             allow_empty: false,
             pos_marker: Some(pos_marker),
-            raw: crate::token::RawString::new(raw, quoted_value, escape_replacement, casefold),
+            raw: crate::token::RawString::new(raw, quoted_value, escape_replacements, casefold),
             is_whitespace: false,
             is_code: true,
             is_comment: false,
@@ -60,7 +59,11 @@ impl Token {
     }
 
     pub fn raw_token(raw: String, pos_marker: PositionMarker, config: TokenConfig) -> Self {
-        let suffix = format!("'{}'", raw.escape_debug().to_string().trim_matches('"'));
+        // Render the stringify suffix with the shared python_repr helper (the
+        // same one the token Display uses), rather than a second ad-hoc
+        // escape_debug quoting that diverges from Python's repr for embedded
+        // quotes, control chars and non-space whitespace.
+        let suffix = crate::token::python_repr(&raw);
 
         let mut token = Token::base_token(raw, pos_marker, config, vec![]);
         token.class_name = Cow::Borrowed("RawSegment");
@@ -71,7 +74,13 @@ impl Token {
     }
 
     pub fn code_token(raw: String, pos_marker: PositionMarker, config: TokenConfig) -> Self {
-        Self::raw_token(raw, pos_marker, config)
+        let mut token = Self::raw_token(raw, pos_marker, config);
+        // PYTHON PARITY: code-matched tokens are CodeSegment on the Python
+        // side; class_name feeds the Display used in user-visible "Found
+        // <...>" parse-error messages (token_type still drives class
+        // selection elsewhere).
+        token.class_name = Cow::Borrowed("CodeSegment");
+        token
     }
 
     pub fn symbol_token(raw: String, pos_marker: PositionMarker, config: TokenConfig) -> Self {
@@ -135,6 +144,18 @@ impl Token {
         token.token_type = Cow::Borrowed("unlexable");
         token.class_name = Cow::Borrowed("UnlexableSegment");
         token.class_types = UNLEXABLE_CT.clone();
+        token
+    }
+
+    /// Text that a command-line client reads itself, such as its delimiter.
+    ///
+    /// The lexer has already said what this is, so a grammar matches it by
+    /// type only, never by its text: a delimiter `$$` or `go` is never a name.
+    pub fn client_text_token(raw: String, pos_marker: PositionMarker, config: TokenConfig) -> Self {
+        let mut token = Self::code_token(raw, pos_marker, config);
+        token.token_type = Cow::Borrowed("client_text");
+        token.class_name = Cow::Borrowed("ClientTextSegment");
+        token.class_types = CLIENT_TEXT_CT.clone();
         token
     }
 
@@ -295,6 +316,50 @@ impl Token {
             )
         }
     }
+
+    /// Lightweight raw token for reparse validation — skips `python_repr`
+    /// suffix formatting, UUID minting, and `PositionMarker` construction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_validation(
+        raw: String,
+        token_type: String,
+        class_types: Arc<HashSet<String>>,
+        instance_types: Vec<String>,
+        is_code: bool,
+        is_whitespace: bool,
+        is_comment: bool,
+    ) -> Self {
+        Self {
+            token_type: Cow::Owned(token_type),
+            class_name: Cow::Borrowed("RawSegment"),
+            instance_types,
+            class_types,
+            comment_separate: false,
+            is_meta: false,
+            allow_empty: false,
+            pos_marker: None,
+            raw: crate::token::RawString::new(raw, None, None, crate::token::CaseFold::None),
+            is_whitespace,
+            is_code,
+            is_comment,
+            _default_raw: Cow::Borrowed(""),
+            indent_value: 0,
+            is_templated: false,
+            block_uuid: None,
+            source_str: None,
+            block_type: None,
+            parent: None,
+            parent_idx: None,
+            segments: Vec::new(),
+            preface_modifier: Cow::Borrowed(""),
+            suffix: Cow::Borrowed(""),
+            uuid: 0,
+            source_fixes: None,
+            trim_start: None,
+            trim_chars: None,
+            matching_bracket_idx: None,
+        }
+    }
 }
 
 /// The class-type hierarchy is fully determined by a token's kind (the lexer
@@ -307,7 +372,7 @@ fn make_class_types(types: &[&str]) -> Arc<HashSet<String>> {
 
 macro_rules! class_types_static {
     ($name:ident, $($ty:literal),+) => {
-        static $name: Lazy<Arc<HashSet<String>>> = Lazy::new(|| make_class_types(&[$($ty),+]));
+        static $name: LazyLock<Arc<HashSet<String>>> = LazyLock::new(|| make_class_types(&[$($ty),+]));
     };
 }
 
@@ -320,6 +385,7 @@ class_types_static!(BINARY_OPERATOR_CT, "base", "raw", "binary_operator");
 class_types_static!(COMPARISON_OPERATOR_CT, "base", "raw", "comparison_operator");
 class_types_static!(WORD_CT, "base", "raw", "word");
 class_types_static!(UNLEXABLE_CT, "base", "raw", "unlexable");
+class_types_static!(CLIENT_TEXT_CT, "base", "raw", "client_text");
 class_types_static!(WHITESPACE_CT, "base", "raw", "whitespace");
 class_types_static!(NEWLINE_CT, "base", "raw", "newline");
 class_types_static!(COMMENT_CT, "base", "raw", "comment");

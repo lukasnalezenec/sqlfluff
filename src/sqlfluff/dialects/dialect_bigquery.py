@@ -142,6 +142,33 @@ bigquery_dialect.patch_lexer_matchers(
 )
 
 bigquery_dialect.add(
+    # resource_type resource_name in GRANT/REVOKE, e.g. `SCHEMA myProject.myDataset`.
+    # TableReferenceSegment (not ObjectReferenceSegment) so that dashed project IDs
+    # like my-project.mydataset.mytable are accepted, as they are elsewhere.
+    AccessResourceGrammar=Sequence(
+        OneOf(
+            "SCHEMA",
+            "TABLE",
+            "VIEW",
+            "PROJECT",
+            Sequence("EXTERNAL", "TABLE"),
+        ),
+        Ref("TableReferenceSegment"),
+    ),
+    # Whole tables and models as function arguments, e.g.:
+    #   CHANGES(TABLE mydataset.mytable, NULL, NULL)
+    #   ML.PREDICT(MODEL mydataset.mymodel, TABLE mydataset.mytable)
+    # TABLE can also be followed by a call to a table function.
+    TableOrModelArgumentGrammar=OneOf(
+        Sequence(
+            "TABLE",
+            OneOf(
+                Ref("FunctionSegment"),
+                Ref("TableReferenceSegment"),
+            ),
+        ),
+        Sequence("MODEL", Ref("ModelReferenceSegment")),
+    ),
     DoubleQuotedLiteralSegment=TypedParser(
         "double_quote",
         LiteralSegment,
@@ -258,6 +285,36 @@ bigquery_dialect.add(
             type="date_part",
         )
     ),
+    DatePartGrammar=OneOf(
+        Ref("DatetimeUnitSegment"),
+        Ref("DatePartWeekSegment"),
+    ),
+    DateTimeDiffFunctionNameIdentifierSegment=MultiStringParser(
+        ["DATE_DIFF", "DATETIME_DIFF", "TIME_DIFF", "TIMESTAMP_DIFF"],
+        CodeSegment,
+        type="function_name_identifier",
+    ),
+    DateTimeTruncFunctionNameIdentifierSegment=MultiStringParser(
+        ["DATE_TRUNC", "DATETIME_TRUNC", "TIMESTAMP_TRUNC"],
+        CodeSegment,
+        type="function_name_identifier",
+    ),
+    TimeTruncFunctionNameIdentifierSegment=StringParser(
+        "TIME_TRUNC", CodeSegment, type="function_name_identifier"
+    ),
+    LastDayFunctionNameIdentifierSegment=StringParser(
+        "LAST_DAY", CodeSegment, type="function_name_identifier"
+    ),
+    # Arguments after the first expression, shared with chained function calls.
+    DateTimeDiffFunctionContentsGrammar=Sequence(
+        Ref("ExpressionSegment"),
+        Ref("CommaSegment"),
+        Ref("DatePartGrammar"),
+    ),
+    DateTimeTruncFunctionContentsGrammar=Sequence(
+        Ref("DatePartGrammar"),
+        Sequence(Ref("CommaSegment"), Ref("ExpressionSegment"), optional=True),
+    ),
     ProcedureNameIdentifierSegment=OneOf(
         # In BigQuery struct() has a special syntax, so we don't treat it as a function
         RegexParser(
@@ -279,6 +336,17 @@ bigquery_dialect.add(
             OneOf(Sequence("ANY", "TYPE"), Ref("DatatypeSegment")),
         ),
         OneOf(Sequence("ANY", "TYPE"), Ref("DatatypeSegment")),
+    ),
+    # A statement within a procedural block (e.g. BEGIN...END or IF...END IF) with
+    # its delimiter.
+    StatementAndDelimiterGrammar=Sequence(
+        OneOf(
+            # The terminators of the block must not end the statement, e.g. at the
+            # ELSE of a CASE expression or at a column named `exception`.
+            Ref("StatementSegment", reset_terminators=True),
+            Ref("MultiStatementSegment"),
+        ),
+        Ref("DelimiterGrammar"),
     ),
 )
 
@@ -345,14 +413,18 @@ bigquery_dialect.replace(
         )
     ),
     FunctionContentsExpressionGrammar=OneOf(
-        Ref("DatetimeUnitSegment"),
-        Ref("DatePartWeekSegment"),
         Sequence(
             Ref("ExpressionSegment"),
             Sequence(OneOf("IGNORE", "RESPECT"), "NULLS", optional=True),
         ),
         Sequence(Ref("ExpressionSegment"), "HAVING", OneOf("MIN", "MAX")),
         Ref("NamedArgumentSegment"),
+        Ref("TableOrModelArgumentGrammar"),
+    ),
+    # https://cloud.google.com/bigquery/docs/reference/standard-sql/operators#like_operator_quantified
+    LikeGrammar=ansi_dialect.get_grammar("LikeGrammar").copy(
+        insert=[Sequence("LIKE", OneOf("ANY", "SOME", "ALL"))],
+        at=0,
     ),
     # Extend the ANSI FunctionContentsGrammar to allow a FORMAT clause
     # after the CAST-style "AS <datatype>" pattern, e.g.:
@@ -395,11 +467,17 @@ bigquery_dialect.replace(
     NaturalJoinKeywordsGrammar=Nothing(),
     UnconditionalCrossJoinKeywordsGrammar=Ref.keyword("CROSS"),
     MergeIntoLiteralGrammar=Sequence("MERGE", Ref.keyword("INTO", optional=True)),
-    AccessorGrammar=AnyNumberOf(
-        Ref("ArrayAccessorSegment"),
-        Ref("ChainedFunctionCallSegment"),
-        # Add in semi structured expressions
-        Ref("SemiStructuredAccessorSegment"),
+    AccessorGrammar=Sequence(
+        AnyNumberOf(
+            Ref("ArrayAccessorSegment"),
+            Ref("ChainedFunctionCallSegment"),
+            # Add in semi structured expressions
+            Ref("SemiStructuredAccessorSegment"),
+        ),
+        # A wildcard terminates the accessor chain, so it sits outside the
+        # repeating part above - nothing may be chained after it.
+        Ref("SemiStructuredWildcardAccessorSegment", optional=True),
+        allow_gaps=True,
     ),
     BracketedSetExpressionGrammar=Bracketed(Ref("SetExpressionSegment")),
     NotEnforcedGrammar=Sequence("NOT", "ENFORCED"),
@@ -755,7 +833,16 @@ class StatementSegment(ansi.StatementSegment):
             Ref("DropAssignmentStatementSegment"),
             Ref("DropTableFunctionStatementSegment"),
             Ref("CreateTableFunctionStatementSegment"),
-            Ref("PipeStatementSegment"),
+        ],
+        remove=[
+            # BigQuery has no CREATE/DROP CAST or triggers. The inherited
+            # grammars also reference keywords (CONSTRUCTOR, REFERENCING, ...)
+            # that this dialect never registers, so reaching them raised an
+            # internal RuntimeError instead of parsing.
+            Ref("CreateCastStatementSegment"),
+            Ref("DropCastStatementSegment"),
+            Ref("CreateTriggerStatementSegment"),
+            Ref("DropTriggerStatementSegment"),
         ],
     )
 
@@ -786,13 +873,7 @@ class ForInStatementsSegment(BaseSegment):
 
     type = "for_in_statements"
     match_grammar = AnyNumberOf(
-        Sequence(
-            OneOf(
-                Ref("StatementSegment"),
-                Ref("MultiStatementSegment"),
-            ),
-            Ref("DelimiterGrammar"),
-        ),
+        Ref("StatementAndDelimiterGrammar"),
         terminators=[Sequence("END", "FOR")],
         reset_terminators=True,
     )
@@ -829,13 +910,7 @@ class RepeatStatementsSegment(BaseSegment):
 
     type = "repeat_statements"
     match_grammar = AnyNumberOf(
-        Sequence(
-            OneOf(
-                Ref("StatementSegment"),
-                Ref("MultiStatementSegment"),
-            ),
-            Ref("DelimiterGrammar"),
-        ),
+        Ref("StatementAndDelimiterGrammar"),
         terminators=["UNTIL"],
         reset_terminators=True,
     )
@@ -868,13 +943,7 @@ class IfStatementsSegment(BaseSegment):
 
     type = "if_statements"
     match_grammar = AnyNumberOf(
-        Sequence(
-            OneOf(
-                Ref("StatementSegment"),
-                Ref("MultiStatementSegment"),
-            ),
-            Ref("DelimiterGrammar"),
-        ),
+        Ref("StatementAndDelimiterGrammar"),
         terminators=[
             "ELSE",
             "ELSEIF",
@@ -928,13 +997,7 @@ class LoopStatementsSegment(BaseSegment):
 
     type = "loop_statements"
     match_grammar = AnyNumberOf(
-        Sequence(
-            OneOf(
-                Ref("StatementSegment"),
-                Ref("MultiStatementSegment"),
-            ),
-            Ref("DelimiterGrammar"),
-        ),
+        Ref("StatementAndDelimiterGrammar"),
         terminators=[Sequence("END", "LOOP")],
         reset_terminators=True,
     )
@@ -965,13 +1028,7 @@ class WhileStatementsSegment(BaseSegment):
 
     type = "while_statements"
     match_grammar = AnyNumberOf(
-        Sequence(
-            OneOf(
-                Ref("StatementSegment"),
-                Ref("MultiStatementSegment"),
-            ),
-            Ref("DelimiterGrammar"),
-        ),
+        Ref("StatementAndDelimiterGrammar"),
         terminators=[Sequence("END", "WHILE")],
         reset_terminators=True,
     )
@@ -1025,7 +1082,35 @@ class IntervalExpressionSegment(ansi.IntervalExpressionSegment):
     )
 
 
+class WithExpressionSegment(BaseSegment):
+    """A WITH expression, which assigns variables and then returns an expression.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/operators#with_expression
+    """
+
+    type = "with_expression"
+    match_grammar = Sequence(
+        "WITH",
+        Bracketed(
+            Delimited(
+                Sequence(
+                    Ref("SingleIdentifierGrammar"),
+                    "AS",
+                    Ref("ExpressionSegment"),
+                ),
+            ),
+            Ref("CommaSegment"),
+            Ref("ExpressionSegment"),
+        ),
+    )
+
+
 bigquery_dialect.replace(
+    # This grammar sits in the inner OneOf of Expression_D_Grammar, so a WITH
+    # expression takes the accessors after it, as in WITH(a AS [1], a)[OFFSET(0)].
+    Expression_D_Potential_Select_Statement_Without_Brackets=ansi_dialect.get_grammar(
+        "Expression_D_Potential_Select_Statement_Without_Brackets"
+    ).copy(insert=[Ref("WithExpressionSegment")]),
     QuotedIdentifierSegment=TypedParser(
         "back_quote",
         IdentifierSegment,
@@ -1059,13 +1144,13 @@ bigquery_dialect.replace(
         ),
     ),
     FunctionNameIdentifierSegment=OneOf(
-        # In BigQuery struct() and array() have a special syntax,
+        # In BigQuery struct(), array() and with() have a special syntax,
         # so we don't treat them as functions
         RegexParser(
             r"[A-Z_][A-Z0-9_]*",
             CodeSegment,
             type="function_name_identifier",
-            anti_template=r"^(STRUCT|ARRAY)$",
+            anti_template=r"^(STRUCT|ARRAY|WITH)$",
         ),
         RegexParser(
             r"`[^`]*`",
@@ -1185,17 +1270,95 @@ class FunctionNameSegment(ansi.FunctionNameSegment):
     )
 
 
-class DateTimeFunctionContentsSegment(ansi.DateTimeFunctionContentsSegment):
-    """Datetime function contents segment."""
+class DatePartFunctionNameSegment(ansi.DatePartFunctionNameSegment):
+    """Datetime function names, including the optional SAFE prefix."""
 
     match_grammar = Sequence(
-        Bracketed(
-            Delimited(
-                Ref("DatetimeUnitSegment"),
-                Ref("DatePartWeekSegment"),
-                Ref("FunctionContentsGrammar"),
-            ),
-        )
+        Sequence("SAFE", Ref("DotSegment"), optional=True),
+        Ref("DatePartFunctionName"),
+    )
+
+
+class DateTimeDiffFunctionNameSegment(BaseSegment):
+    """Date or time difference function names."""
+
+    type = "function_name"
+    match_grammar = Sequence(
+        Sequence("SAFE", Ref("DotSegment"), optional=True),
+        Ref("DateTimeDiffFunctionNameIdentifierSegment"),
+    )
+
+
+class DateTimeDiffFunctionContentsSegment(BaseSegment):
+    """Difference arguments: two expressions followed by a date part."""
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        Ref("ExpressionSegment"),
+        Ref("CommaSegment"),
+        Ref("DateTimeDiffFunctionContentsGrammar"),
+    )
+
+
+class DateTimeTruncFunctionNameSegment(BaseSegment):
+    """Truncation function names which support a timestamp overload."""
+
+    type = "function_name"
+    match_grammar = Sequence(
+        Sequence("SAFE", Ref("DotSegment"), optional=True),
+        Ref("DateTimeTruncFunctionNameIdentifierSegment"),
+    )
+
+
+class DateTimeTruncFunctionContentsSegment(BaseSegment):
+    """Truncation arguments: expression, date part, optional time zone."""
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        Ref("ExpressionSegment"),
+        Ref("CommaSegment"),
+        Ref("DateTimeTruncFunctionContentsGrammar"),
+    )
+
+
+class TimeTruncFunctionNameSegment(BaseSegment):
+    """TIME_TRUNC function name."""
+
+    type = "function_name"
+    match_grammar = Sequence(
+        Sequence("SAFE", Ref("DotSegment"), optional=True),
+        Ref("TimeTruncFunctionNameIdentifierSegment"),
+    )
+
+
+class TimeTruncFunctionContentsSegment(BaseSegment):
+    """TIME_TRUNC arguments: an expression followed by a date part."""
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        Ref("ExpressionSegment"),
+        Ref("CommaSegment"),
+        Ref("DatePartGrammar"),
+    )
+
+
+class LastDayFunctionNameSegment(BaseSegment):
+    """LAST_DAY function name."""
+
+    type = "function_name"
+    match_grammar = Sequence(
+        Sequence("SAFE", Ref("DotSegment"), optional=True),
+        Ref("LastDayFunctionNameIdentifierSegment"),
+    )
+
+
+class LastDayFunctionContentsSegment(BaseSegment):
+    """LAST_DAY arguments: an expression followed by an optional date part."""
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        Ref("ExpressionSegment"),
+        Sequence(Ref("CommaSegment"), Ref("DatePartGrammar"), optional=True),
     )
 
 
@@ -1273,19 +1436,22 @@ class FunctionSegment(ansi.FunctionSegment):
                 Ref("NormalizeFunctionContentsSegment"),
             ),
             Sequence(
-                # Treat functions which take date parts separately
-                # So those functions parse date parts as DatetimeUnitSegment
-                # rather than identifiers.
-                Ref(
-                    "DatePartFunctionNameSegment",
-                    exclude=OneOf(
-                        Ref("ExtractFunctionNameSegment"),
-                        Ref("ArrayAggFunctionNameSegment"),
-                        Ref("ArrayConcatAggFunctionNameSegment"),
-                        Ref("StringAggFunctionNameSegment"),
-                    ),
-                ),
-                Ref("DateTimeFunctionContentsSegment"),
+                # Date parts only occur at specific argument positions. The other
+                # arguments may contain columns named year, month, etc.
+                Ref("DateTimeDiffFunctionNameSegment"),
+                Ref("DateTimeDiffFunctionContentsSegment"),
+            ),
+            Sequence(
+                Ref("DateTimeTruncFunctionNameSegment"),
+                Ref("DateTimeTruncFunctionContentsSegment"),
+            ),
+            Sequence(
+                Ref("TimeTruncFunctionNameSegment"),
+                Ref("TimeTruncFunctionContentsSegment"),
+            ),
+            Sequence(
+                Ref("LastDayFunctionNameSegment"),
+                Ref("LastDayFunctionContentsSegment"),
             ),
             Sequence(
                 Sequence(
@@ -1308,6 +1474,11 @@ class FunctionSegment(ansi.FunctionSegment):
                 # Functions returning STRUCTs in BigQuery can have the fields
                 # elements referenced (e.g. ".a"), including wildcards (e.g. ".*")
                 # or multiple nested fields (e.g. ".a.b", or ".a.b.c")
+                # Note the wildcard form is deliberately *not* matched here. It is
+                # left to `AccessorGrammar`, which is applied after the function and
+                # is the single place that enforces the wildcard being terminal.
+                # Matching it here would let the outer grammar chain a further
+                # accessor after the star (e.g. `f(a).b.*.z`).
                 Ref("SemiStructuredAccessorSegment", optional=True),
                 Ref("PostFunctionGrammar", optional=True),
             ),
@@ -1546,10 +1717,7 @@ class BeginStatementSegment(BaseSegment):
         Sequence(
             Indent,
             AnyNumberOf(
-                Sequence(
-                    OneOf(Ref("StatementSegment"), Ref("MultiStatementSegment")),
-                    Ref("DelimiterGrammar"),
-                ),
+                Ref("StatementAndDelimiterGrammar"),
                 # We can't terminate on `END` due to possible nesting
                 terminators=["EXCEPTION"],
                 reset_terminators=True,
@@ -1563,10 +1731,7 @@ class BeginStatementSegment(BaseSegment):
                 "THEN",
                 Indent,
                 AnyNumberOf(
-                    Sequence(
-                        OneOf(Ref("StatementSegment"), Ref("MultiStatementSegment")),
-                        Ref("DelimiterGrammar"),
-                    ),
+                    Ref("StatementAndDelimiterGrammar"),
                     min_times=1,
                     # We can't terminate on `END` due to possible nesting
                     reset_terminators=True,
@@ -1720,28 +1885,66 @@ class NamedArgumentSegment(BaseSegment):
     match_grammar = Sequence(
         Ref("NakedIdentifierSegment"),
         Ref("RightArrowSegment"),
-        Ref("ExpressionSegment"),
+        OneOf(
+            Ref("ExpressionSegment"),
+            Ref("TableOrModelArgumentGrammar"),
+        ),
     )
 
 
 class SemiStructuredAccessorSegment(BaseSegment):
-    """A semi-structured data accessor segment."""
+    """A semi-structured data accessor segment.
+
+    This covers the non-wildcard part of an accessor chain (e.g. `.a`, `.a.b`,
+    `.a[0].b`). A wildcard is handled separately by
+    :class:`SemiStructuredWildcardAccessorSegment` so that it can only appear as
+    the final element of the chain.
+    """
 
     type = "semi_structured_expression"
     match_grammar = Sequence(
         AnyNumberOf(
             Sequence(
                 Ref("DotSegment"),
-                OneOf(
-                    Ref("SingleIdentifierGrammar"),
-                    Ref("StarSegment"),
-                ),
+                Ref("SingleIdentifierGrammar"),
                 allow_gaps=True,
             ),
             Ref("ArrayAccessorSegment", optional=True),
             allow_gaps=True,
             min_times=1,
         ),
+        allow_gaps=True,
+    )
+
+
+class SemiStructuredWildcardAccessorSegment(BaseSegment):
+    """A wildcard terminating a semi-structured accessor chain.
+
+    A wildcard is only valid as the *final* element of an accessor chain, and it
+    may carry the EXCEPT/REPLACE modifiers, e.g. `results[0].* EXCEPT (cola)`.
+    Keeping it out of the repeating part of ``AccessorGrammar`` is what stops
+    invalid mid-chain forms such as `a.b.*.c` from parsing.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/query-syntax#select_except
+    """
+
+    type = "semi_structured_expression"
+    match_grammar = Sequence(
+        # Any fields preceding the wildcard are part of the same accessor, so
+        # that `.b.*` stays a single segment rather than being split in two.
+        AnyNumberOf(
+            Sequence(
+                Ref("DotSegment"),
+                Ref("SingleIdentifierGrammar"),
+                allow_gaps=True,
+            ),
+            Ref("ArrayAccessorSegment", optional=True),
+            allow_gaps=True,
+        ),
+        Ref("DotSegment"),
+        Ref("StarSegment"),
+        Ref("ExceptClauseSegment", optional=True),
+        Ref("ReplaceClauseSegment", optional=True),
         allow_gaps=True,
     )
 
@@ -1885,7 +2088,9 @@ class TableReferenceSegment(SplittableObjectReferenceGrammar):
             Ref("JoinLikeClauseGrammar"),
             BracketedSegment,
         ],
-        allow_gaps=False,
+        # Whitespace and comments may separate the dot-delimited path parts.
+        # Keep the sequences above gap-free so hyphenated names stay intact.
+        allow_gaps=True,
     )
 
     def iter_raw_references(self):
@@ -1903,6 +2108,17 @@ class TableReferenceSegment(SplittableObjectReferenceGrammar):
             "TableReferenceSegment.iter_raw_references()", "iter_raw_references()"
         )
         yield from dialect_common._iter_raw_references_bigquery_table(self)
+
+
+class ModelReferenceSegment(ansi.ObjectReferenceSegment):
+    """A reference to a model, e.g. in ``ML.PREDICT(MODEL mydataset.mymodel, ...)``.
+
+    It has its own type, so that the analysis of column references can skip it.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-predict
+    """
+
+    type = "model_reference"
 
 
 class SystemVariableSegment(BaseSegment):
@@ -2065,6 +2281,41 @@ class GrantToSegment(BaseSegment):
     )
 
 
+class GrantStatementSegment(ansi.GrantStatementSegment):
+    """A `GRANT` statement.
+
+    BigQuery's DCL grants IAM roles on a resource to a list of principals,
+    which is much narrower than the generic ANSI grammar.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/data-control-language
+    """
+
+    match_grammar: Matchable = Sequence(
+        "GRANT",
+        Delimited(Ref("RoleReferenceSegment"), terminators=["ON"]),
+        "ON",
+        Ref("AccessResourceGrammar"),
+        "TO",
+        Delimited(Ref("QuotedLiteralSegment")),
+    )
+
+
+class RevokeStatementSegment(ansi.RevokeStatementSegment):
+    """A `REVOKE` statement.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/data-control-language
+    """
+
+    match_grammar: Matchable = Sequence(
+        "REVOKE",
+        Delimited(Ref("RoleReferenceSegment"), terminators=["ON"]),
+        "ON",
+        Ref("AccessResourceGrammar"),
+        "FROM",
+        Delimited(Ref("QuotedLiteralSegment")),
+    )
+
+
 class OptionsSegment(BaseSegment):
     """OPTIONS clause for a table."""
 
@@ -2078,7 +2329,9 @@ class OptionsSegment(BaseSegment):
                     Ref("ParameterNameSegment"),
                     Ref("EqualsSegment"),
                     Ref("BaseExpressionElementGrammar"),
-                )
+                ),
+                # The brackets might be empty i.e. `OPTIONS()`.
+                optional=True,
             )
         ),
     )
@@ -2807,44 +3060,27 @@ class FromUnpivotExpressionSegment(BaseSegment):
             "NULLS",
             optional=True,
         ),
-        OneOf(
-            # single column unpivot
-            Bracketed(
+        Bracketed(
+            # The value column set may be a single bare identifier or a
+            # parenthesised list of one or more identifiers.
+            OneOf(
                 Ref("SingleIdentifierGrammar"),
-                "FOR",
-                Ref("SingleIdentifierGrammar"),
-                "IN",
-                Bracketed(
-                    Delimited(
-                        Sequence(
-                            Delimited(Ref("SingleIdentifierGrammar")),
-                            Ref("UnpivotAliasExpressionSegment", optional=True),
-                        ),
-                    ),
-                ),
+                Bracketed(Delimited(Ref("SingleIdentifierGrammar"))),
             ),
-            # multi column unpivot
+            "FOR",
+            Ref("SingleIdentifierGrammar"),
+            "IN",
             Bracketed(
-                Bracketed(
-                    Delimited(
-                        Ref("SingleIdentifierGrammar"),
-                        min_delimiters=1,
-                    ),
-                ),
-                "FOR",
-                Ref("SingleIdentifierGrammar"),
-                "IN",
-                Bracketed(
-                    Delimited(
-                        Sequence(
-                            Bracketed(
-                                Delimited(
-                                    Ref("SingleIdentifierGrammar"),
-                                    min_delimiters=1,
-                                ),
-                            ),
-                            Ref("UnpivotAliasExpressionSegment", optional=True),
+                Delimited(
+                    Sequence(
+                        # Each column set may likewise be a single bare
+                        # identifier or a parenthesised list. The two forms
+                        # can be mixed freely within one UNPIVOT clause.
+                        OneOf(
+                            Ref("SingleIdentifierGrammar"),
+                            Bracketed(Delimited(Ref("SingleIdentifierGrammar"))),
                         ),
+                        Ref("UnpivotAliasExpressionSegment", optional=True),
                     ),
                 ),
             ),
@@ -2861,8 +3097,10 @@ class InsertStatementSegment(ansi.InsertStatementSegment):
     match_grammar = Sequence(
         "INSERT",
         Ref.keyword("INTO", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("BracketedColumnReferenceListGrammar", optional=True),
+        Dedent,
         Ref("SelectableGrammar"),
     )
 
@@ -2969,8 +3207,10 @@ class DeleteStatementSegment(BaseSegment):
     match_grammar: Matchable = Sequence(
         "DELETE",
         Ref.keyword("FROM", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("AliasExpressionSegment", optional=True),
+        Dedent,
         Ref("WhereClauseSegment", optional=True),
     )
 
@@ -3638,7 +3878,7 @@ class DropAssignmentStatementSegment(BaseSegment):
 
 
 class PipeStatementSegment(BaseSegment):
-    """A `PIPE` statement.
+    """A pipe query: a base query followed by pipe operators.
 
     https://cloud.google.com/bigquery/docs/reference/standard-sql/pipe-syntax
     """
@@ -3651,11 +3891,34 @@ class PipeStatementSegment(BaseSegment):
             AnyNumberOf(Ref("PipeOperatorClauseSegment")),
         ),
         Sequence(
-            Ref("SelectableGrammar"),
+            OneOf(
+                OptionallyBracketed(Ref("SelectStatementSegment")),
+                Ref("SetExpressionSegment"),
+                Bracketed(Ref("SelectableGrammar")),
+            ),
             Ref("AliasExpressionSegment", optional=True),
             AnyNumberOf(Ref("PipeOperatorClauseSegment"), min_times=1),
         ),
     )
+
+
+bigquery_dialect.replace(
+    NonWithSelectableGrammar=OneOf(
+        Ref("SetExpressionSegment"),
+        OptionallyBracketed(Ref("SelectStatementSegment")),
+        Ref("NonSetSelectableGrammar"),
+        Ref("PipeStatementSegment"),
+    ),
+    NonSetSelectableGrammar=OneOf(
+        Ref("ValuesClauseSegment"),
+        Ref("UnorderedSelectStatementSegment"),
+        Bracketed(Ref("SelectStatementSegment")),
+        Bracketed(Ref("WithCompoundStatementSegment")),
+        Bracketed(Ref("NonSetSelectableGrammar")),
+        Bracketed(Ref("PipeStatementSegment")),
+        Ref("BracketedSetExpressionGrammar"),
+    ),
+)
 
 
 class PipeOperatorClauseSegment(BaseSegment):
@@ -3685,7 +3948,28 @@ class PipeOperatorClauseSegment(BaseSegment):
             Ref("SamplingExpressionSegment"),
             Ref("PivotOperatorSegment"),
             Ref("UnpivotOperatorSegment"),
+            "DISTINCT",
+            Ref("PipeWithClauseSegment"),
         ),
+    )
+
+
+class PipeWithClauseSegment(BaseSegment):
+    """A `WITH` pipe operator, defining CTEs for the rest of the query.
+
+    https://cloud.google.com/bigquery/docs/reference/standard-sql/pipe-syntax#with_pipe_operator
+    """
+
+    type = "pipe_with_clause"
+
+    match_grammar: Matchable = Sequence(
+        "WITH",
+        Indent,
+        Delimited(
+            Ref("CTEDefinitionSegment"),
+            allow_trailing=True,
+        ),
+        Dedent,
     )
 
 
@@ -3699,12 +3983,14 @@ class ExtendClauseSegment(BaseSegment):
 
     match_grammar: Matchable = Sequence(
         "EXTEND",
+        Indent,
         Delimited(
             Sequence(
                 Ref("BaseExpressionElementGrammar"),
                 Ref("AliasExpressionSegment", optional=True),
             ),
         ),
+        Dedent,
     )
 
 
@@ -3794,6 +4080,7 @@ class AggregateClauseSegment(BaseSegment):
 
     match_grammar: Matchable = Sequence(
         "AGGREGATE",
+        Indent,
         Delimited(
             Sequence(
                 Ref("BaseExpressionElementGrammar"),
@@ -3805,6 +4092,7 @@ class AggregateClauseSegment(BaseSegment):
                 ),
             ),
         ),
+        Dedent,
         Ref("GroupAndOrderByClauseSegment", optional=True),
     )
 
@@ -3853,24 +4141,6 @@ class UnpivotOperatorSegment(BaseSegment):
     )
 
 
-class CTEDefinitionSegment(ansi.CTEDefinitionSegment):
-    """A CTE Definition from a WITH statement.
-
-    BigQuery allows FROM clauses directly in CTEs without requiring SELECT statements.
-    This extends the ANSI definition to support this pipe syntax.
-    """
-
-    match_grammar = Sequence(
-        Ref("SingleIdentifierGrammar"),
-        Ref("CTEColumnList", optional=True),
-        Ref.keyword("AS", optional=True),
-        Bracketed(
-            OneOf(Ref("SelectableGrammar"), Ref("PipeStatementSegment")),
-            parse_mode=ParseMode.GREEDY,
-        ),
-    )
-
-
 class ChainedFunctionCallSegment(BaseSegment):
     """Postfix chained function call accessor: .FUNC(args...) in BigQuery."""
 
@@ -3878,8 +4148,30 @@ class ChainedFunctionCallSegment(BaseSegment):
 
     match_grammar = Sequence(
         Ref("DotSegment"),
-        Ref("FunctionNameIdentifierSegment"),
-        Bracketed(
-            Ref("FunctionContentsGrammar", optional=True),
+        OneOf(
+            # The chained input supplies the first expression argument.
+            Sequence(
+                Ref("DateTimeDiffFunctionNameIdentifierSegment"),
+                Bracketed(Ref("DateTimeDiffFunctionContentsGrammar")),
+            ),
+            Sequence(
+                Ref("DateTimeTruncFunctionNameIdentifierSegment"),
+                Bracketed(Ref("DateTimeTruncFunctionContentsGrammar")),
+            ),
+            Sequence(
+                Ref("TimeTruncFunctionNameIdentifierSegment"),
+                Bracketed(Ref("DatePartGrammar")),
+            ),
+            Sequence(
+                Ref("LastDayFunctionNameIdentifierSegment"),
+                Bracketed(Ref("DatePartGrammar", optional=True)),
+            ),
+            Sequence(
+                Ref(
+                    "FunctionNameIdentifierSegment",
+                    exclude=Ref("DatePartFunctionName"),
+                ),
+                Bracketed(Ref("FunctionContentsGrammar", optional=True)),
+            ),
         ),
     )

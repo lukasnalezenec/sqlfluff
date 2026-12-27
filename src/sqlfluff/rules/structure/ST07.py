@@ -2,6 +2,7 @@
 
 from typing import Optional
 
+from sqlfluff.core.dialects.common import iter_raw_references
 from sqlfluff.core.parser import (
     BaseSegment,
     IdentifierSegment,
@@ -20,17 +21,12 @@ class Rule_ST07(BaseRule):
     """Prefer specifying join keys instead of using ``USING``.
 
     .. note::
-       This rule was originally taken from the `dbt Style Guide
-       <https://github.com/dbt-labs/corp/blob/ main/dbt_style_guide.md>`_
-       which notes that:
+       This rule was originally taken from the dbt Style Guide.
 
-        Certain warehouses have inconsistencies in ``USING``
-        results (specifically Snowflake).
-
-       In fact `dbt removed it from their style guide in February 2022
-       <https://github.com/dbt-labs/corp/pull/58>`_. However, some like the
-       rule, so for now we will keep it in SQLFluff, but encourage those that
-       do not find value in the rule, to turn it off.
+       In fact dbt removed it from their style guide in February 2022.
+       However, some like the rule, so for now we will keep it in
+       SQLFluff, but encourage those that do not find value in the
+       rule, to turn it off.
 
     .. note::
 
@@ -118,16 +114,84 @@ class Rule_ST07(BaseRule):
         if len(table_aliases) < 2:
             return unfixable_result
 
+        using_col_segments = _extract_cols_from_using(segment, using_anchor)
+        using_cols = [seg.raw for seg in using_col_segments]
+
+        # A USING join de-duplicates the join columns, so any reference whose
+        # leading identifier is a USING column -- a bare ``field_1`` in the
+        # SELECT clause, or a struct access like ``field_1.nested_field`` --
+        # relies on that de-duplication. Rewriting to an ON condition would
+        # make such references ambiguous and produce invalid SQL, so flag the
+        # USING clause but leave it unfixable. Names are compared using the
+        # dialect's identifier normalization (which respects quoting and
+        # case-folding) rather than a raw upper-case; this also stays
+        # conservative when a USING column name happens to match a table
+        # alias (a ``field_1.nested_field`` struct access is then still
+        # treated as unfixable rather than assumed to be ``table.column``).
+        # https://github.com/sqlfluff/sqlfluff/issues/7230
+        using_cols_normalized = {seg.raw_normalized() for seg in using_col_segments}
+        if select_info:
+            for ref in select_info.reference_buffer:
+                parts = list(iter_raw_references(ref, context.dialect.name))
+                if not parts:  # pragma: no cover
+                    continue
+                if parts[0].segments[0].raw_normalized() in using_cols_normalized:
+                    return unfixable_result
+
+        # A later USING join re-merges its own keys across its whole left flank.
+        # Once this join becomes ON, that flank keeps a distinct copy of every
+        # key rather than the single merged column, so a later USING on the same
+        # key becomes ambiguous and the query stops being valid. Flag the clause
+        # but leave it unfixable.
+        # https://github.com/sqlfluff/sqlfluff/issues/8950
+        join_index = next(
+            (
+                i
+                for i, sibling in enumerate(tables_in_join)
+                if sibling is context.segment
+            ),
+            len(tables_in_join),
+        )
+        for sibling in list(tables_in_join)[join_index + 1 :]:
+            sibling_segments = Segments(sibling)
+            sibling_using = sibling_segments.children(sp.is_keyword("using")).first()
+            if len(sibling_using) == 0:
+                continue
+            sibling_cols = _extract_cols_from_using(sibling_segments, sibling_using)
+            if {col.raw_normalized() for col in sibling_cols} & using_cols_normalized:
+                return unfixable_result
+
+        # An unqualified ``*`` expands to the single merged copy of each USING
+        # column, but to one copy per joined table once the clause becomes ON.
+        # That changes the result set without raising a parse error, so mapping
+        # the clause onto a fix would silently change what the query returns.
+        # https://github.com/sqlfluff/sqlfluff/issues/8950
+        if _has_unqualified_wildcard(parent_select, using_cols_normalized):
+            return unfixable_result
+
         to_delete, insert_after_anchor = _extract_deletion_sequence_and_anchor(segment)
 
-        table_a, table_b = table_aliases[:2]
+        # This join connects the base table of its from_expression with the
+        # table joined here -- not necessarily the SELECT's first two tables,
+        # which diverge when a comma-join precedes this USING join.
+        alias_by_element = {
+            ta.from_expression_element.uuid: ta
+            for ta in table_aliases
+            if ta.from_expression_element is not None
+        }
+        left_element = tables_in_join.get(0)
+        right_element = segment.children(sp.is_type("from_expression_element")).get(0)
+        table_a = alias_by_element.get(left_element.uuid) if left_element else None
+        table_b = alias_by_element.get(right_element.uuid) if right_element else None
+        if table_a is None or table_b is None:  # pragma: no cover
+            return unfixable_result
         edit_segments = [
             KeywordSegment(raw="ON"),
             WhitespaceSegment(raw=" "),
         ] + _generate_join_conditions(
             table_a.ref_str,
             table_b.ref_str,
-            _extract_cols_from_using(segment, using_anchor),
+            using_cols,
         )
 
         assert table_a.segment
@@ -147,16 +211,54 @@ class Rule_ST07(BaseRule):
         )
 
 
-def _extract_cols_from_using(join_clause: Segments, using_segs: Segments) -> list[str]:
+def _has_unqualified_wildcard(
+    select_statement: BaseSegment, using_cols: set[str]
+) -> bool:
+    """Return whether the select clause exposes a USING column via a bare ``*``."""
+    select_clause = select_statement.get_child("select_clause")
+    if not select_clause:  # pragma: no cover
+        return False
+    for element in select_clause.get_children("select_clause_element"):
+        # A wildcard inside a subquery belongs to that query, not to the
+        # select clause being widened, so stop at a nested select statement.
+        for wildcard in element.recursive_crawl(
+            "wildcard_expression", no_recursive_seg_type="select_statement"
+        ):
+            identifier = wildcard.get_child("wildcard_identifier")
+            if identifier is None:  # pragma: no cover
+                continue
+            # A qualified wildcard (``table.*``) still expands to the columns
+            # of a single table, which USING does not change, so only the
+            # unqualified ``*`` is a problem.
+            if any(
+                seg.is_type("symbol") and seg.raw == "." for seg in identifier.segments
+            ):
+                continue
+            # ``* EXCEPT (id)`` never exposes ``id``, so a wildcard whose
+            # exclusions cover every USING key expands to the same columns
+            # either way and the rewrite stays safe.
+            except_clause = wildcard.get_child("select_except_clause")
+            if except_clause:
+                excluded = {
+                    seg.raw_normalized()
+                    for seg in except_clause.recursive_crawl(
+                        "naked_identifier", "quoted_identifier"
+                    )
+                }
+                if using_cols and using_cols <= excluded:
+                    continue
+            return True
+    return False
+
+
+def _extract_cols_from_using(join_clause: Segments, using_segs: Segments) -> Segments:
     # First bracket after the USING keyword, then find ids
-    using_cols: list[str] = (
+    return (
         join_clause.children()
         .select(start_seg=using_segs[0], select_if=sp.is_type("bracketed"))
         .first()
         .children(sp.is_type("identifier"))
-        .apply(lambda el: el.raw)
     )
-    return using_cols
 
 
 def _generate_join_conditions(

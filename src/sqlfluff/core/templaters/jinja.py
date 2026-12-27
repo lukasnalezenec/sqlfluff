@@ -6,9 +6,11 @@ import importlib.util
 import logging
 import os.path
 import pkgutil
+import re
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from functools import reduce
+from types import CodeType
 from typing import (
     Any,
     Callable,
@@ -26,9 +28,12 @@ from jinja2 import (
     TemplateSyntaxError,
     meta,
 )
+from jinja2.defaults import DEFAULT_POLICIES
 from jinja2.exceptions import TemplateNotFound, UndefinedError
-from jinja2.ext import Extension
+from jinja2.ext import ExprStmtExtension, Extension
+from jinja2.filters import FILTERS as DEFAULT_FILTERS
 from jinja2.sandbox import SandboxedEnvironment
+from jinja2.tests import TESTS as DEFAULT_TESTS
 
 from sqlfluff.core.config import FluffConfig
 from sqlfluff.core.errors import SQLFluffUserError, SQLTemplaterError
@@ -41,12 +46,105 @@ from sqlfluff.core.templaters.base import (
     TemplatedFileSlice,
     large_file_check,
 )
-from sqlfluff.core.templaters.builtins.dbt import DBT_BUILTINS, DbtMacroWrapper
+from sqlfluff.core.templaters.builtins.dbt import (
+    DBT_BUILTINS,
+    DbtMacroWrapper,
+    DbtSandboxedEnvironment,
+)
 from sqlfluff.core.templaters.python import PythonTemplater
 from sqlfluff.core.templaters.slicers.tracer import JinjaAnalyzer, JinjaTrace
 
 # Instantiate the templater logger
 templater_logger = logging.getLogger("sqlfluff.templater")
+
+# Compiled macro code, shared by environments that compile the same text the
+# same way. Rendering a file loads each macro file two or more times (see
+# `_get_env_context`), so this saves compiling the same macros over and over.
+_MACRO_CODE_CACHE: dict[tuple[Any, ...], CodeType] = {}
+# The cache is cleared at this size, so a long-running process whose macro
+# files keep changing does not grow it without limit.
+_MACRO_CODE_CACHE_MAX_SIZE = 1024
+# Jinja's defaults as they were when this module was imported, so that later
+# changes to them, in place or not, stop code from being reused.
+_JINJA_FILTERS = dict(DEFAULT_FILTERS)
+_JINJA_TESTS = dict(DEFAULT_TESTS)
+_JINJA_POLICIES = copy.deepcopy(DEFAULT_POLICIES)
+# The attributes that Jinja's own environments set on themselves. Anything else
+# on an environment, such as a code generator set on the instance, could change
+# how it compiles.
+_JINJA_ENV_ATTRIBUTES = frozenset(vars(SandboxedEnvironment()))
+
+
+def _holds_same_objects(mapping: Mapping[str, Any], default: Mapping[str, Any]) -> bool:
+    """Return whether ``mapping`` has the same keys and objects as ``default``."""
+    return mapping.keys() == default.keys() and all(
+        mapping[key] is value for key, value in default.items()
+    )
+
+
+def _compile_macro_template(template: str, env: Environment) -> CodeType:
+    """Compile a macro template, reusing code compiled earlier in this process.
+
+    While compiling, Jinja can run filters, tests, ``finalize``, ``autoescape``,
+    the ``undefined`` class, extensions and environment methods, for example to
+    fold constants, and its filters can read the environment's policies. Code is
+    only reused when all of these are Jinja's defaults, as they were when this
+    module was imported, or sqlfluff's own, and nothing else is set on the
+    environment. Then compiling again would run no other code and give the same
+    result. The template text, environment class, extensions and settings must
+    also match.
+
+    Raises:
+        TemplateSyntaxError: If the template is invalid. Failures are not
+            cached, so an invalid template raises every time.
+    """
+    extension_types = tuple(type(ext) for ext in env.iter_extensions())
+    if not (
+        # A nested config section under `macros` is not a string. Leave it to
+        # Jinja, which raises its own error for it.
+        isinstance(template, str)
+        and type(env) in (Environment, SandboxedEnvironment, DbtSandboxedEnvironment)
+        and vars(env).keys() <= _JINJA_ENV_ATTRIBUTES
+        and all(
+            t in (ExprStmtExtension, DBTTestExtension, DBTMaterializationExtension)
+            for t in extension_types
+        )
+        and _holds_same_objects(env.filters, _JINJA_FILTERS)
+        and _holds_same_objects(env.tests, _JINJA_TESTS)
+        and env.policies == _JINJA_POLICIES
+        and env.finalize is None
+        and isinstance(env.autoescape, bool)
+        and env.undefined is jinja2.Undefined
+    ):
+        return env.compile(template)
+    key = (
+        template,
+        type(env),
+        extension_types,
+        # The lexer settings, as in `jinja2.lexer.get_lexer`.
+        env.block_start_string,
+        env.block_end_string,
+        env.variable_start_string,
+        env.variable_end_string,
+        env.comment_start_string,
+        env.comment_end_string,
+        env.line_statement_prefix,
+        env.line_comment_prefix,
+        env.trim_blocks,
+        env.lstrip_blocks,
+        env.newline_sequence,
+        env.keep_trailing_newline,
+        env.optimized,
+        env.is_async,
+        env.autoescape,
+    )
+    code = _MACRO_CODE_CACHE.get(key)
+    if code is None:
+        code = env.compile(template)
+        if len(_MACRO_CODE_CACHE) >= _MACRO_CODE_CACHE_MAX_SIZE:
+            _MACRO_CODE_CACHE.clear()
+        _MACRO_CODE_CACHE[key] = code
+    return code
 
 
 class UndefinedRecorder:
@@ -96,6 +194,12 @@ class JinjaTemplater(PythonTemplater):
     """
 
     name = "jinja"
+    # Enable persistent warm worker pools. Each worker keeps its Linter and
+    # templater alive across files, so repeated Linter/templater construction
+    # and the per-pool config transfer are paid once per worker rather than
+    # once per file. Uses default protocol implementations from RawTemplater
+    # (no heavy init needed for Jinja).
+    supports_warm_workers = True
 
     class Libraries:
         """Mock namespace for user-defined Jinja library."""
@@ -142,9 +246,11 @@ class JinjaTemplater(PythonTemplater):
 
         # Iterate through keys exported from the loaded template string
         context: dict[str, DbtMacroWrapper] = {}
-        # NOTE: `env.from_string()` will raise TemplateSyntaxError if `template`
-        # is invalid.
-        macro_template = env.from_string(template, globals=ctx)
+        # NOTE: `_compile_macro_template()` will raise TemplateSyntaxError if
+        # `template` is invalid.
+        macro_template = env.template_class.from_code(
+            env, _compile_macro_template(template, env), env.make_globals(ctx)
+        )
 
         # This is kind of low level and hacky but it works
         try:
@@ -314,10 +420,21 @@ class JinjaTemplater(PythonTemplater):
         Returns:
             dict: A dictionary containing the extracted libraries.
         """
-        # If a more global library_path is set, let that take precedence.
-        library_path = config.get("library_path") or config.get_section(
-            (self.templater_selector, self.name, "library_path")
-        )
+        # A global library_path (e.g. from the `--library-path` CLI option) takes
+        # precedence over the project-configured value. Crucially, we must
+        # distinguish an *explicit* global override from an absent one: passing
+        # `--library-path none` stores an explicit ``None`` to disable loading
+        # entirely, and that must win over any project `library_path`. Using a
+        # sentinel (rather than truthiness) keeps the explicit ``None`` from
+        # silently falling back to the project value.
+        _unset = object()
+        global_library_path = config.get("library_path", default=_unset)
+        if global_library_path is _unset:
+            library_path = config.get_section(
+                (self.templater_selector, self.name, "library_path")
+            )
+        else:
+            library_path = global_library_path
         if not library_path:
             return {}
 
@@ -396,6 +513,29 @@ class JinjaTemplater(PythonTemplater):
                 line_pos=pos,
             )
 
+    def _get_jinja_env_kwargs(self, config: Optional[FluffConfig]) -> dict[str, str]:
+        """Read optional Jinja delimiter overrides from config.
+
+        Returns a dict of kwargs to splat into SandboxedEnvironment.
+        All keys are optional; absent keys fall back to Jinja defaults
+        (``{{ }}`` for variables, ``{% %}`` for blocks).
+        """
+        kwargs: dict[str, str] = {}
+        if not config:
+            return kwargs
+        for key in (
+            "variable_start_string",
+            "variable_end_string",
+            "block_start_string",
+            "block_end_string",
+            "comment_start_string",
+            "comment_end_string",
+        ):
+            val = config.get_section((self.templater_selector, self.name, key))
+            if val is not None:
+                kwargs[key] = val
+        return kwargs
+
     def _get_jinja_env(self, config: Optional[FluffConfig] = None) -> Environment:
         """Get a properly configured jinja environment.
 
@@ -406,9 +546,9 @@ class JinjaTemplater(PythonTemplater):
         get_source method to handle missing templates when templating is ignored.
         If 'ignore' is not present or does not contain 'templating', it uses the
         regular FileSystemLoader. It then sets the extensions to ['jinja2.ext.do']
-        and adds the DBTTestExtension if the _apply_dbt_builtins method returns
-        True. Finally, it returns a SandboxedEnvironment object with the
-        specified settings.
+        and adds the DBTTestExtension and DBTMaterializationExtension if the
+        _apply_dbt_builtins method returns True. Finally, it returns a
+        SandboxedEnvironment object with the specified settings.
 
         Args:
             config (dict, optional): A dictionary containing configuration settings.
@@ -446,16 +586,20 @@ class JinjaTemplater(PythonTemplater):
         else:
             loader = FileSystemLoader(final_search_path) if final_search_path else None
         extensions: list[Union[str, type[Extension]]] = ["jinja2.ext.do"]
+        environment_class = SandboxedEnvironment
         if self._apply_dbt_builtins(config):
             extensions.append(DBTTestExtension)
+            extensions.append(DBTMaterializationExtension)
+            environment_class = DbtSandboxedEnvironment
 
-        return SandboxedEnvironment(
+        return environment_class(
             # We explicitly want to preserve newlines.
             keep_trailing_newline=True,
             # The do extension allows the "do" directive
             autoescape=False,
             extensions=extensions,
             loader=loader,
+            **self._get_jinja_env_kwargs(config),
         )
 
     def _get_macros_path(
@@ -750,6 +894,34 @@ class JinjaTemplater(PythonTemplater):
                 "object."
             )
 
+        # Fast path: a file with no Jinja markers renders to itself, so skip
+        # environment construction, Jinja parsing, rendering and tracing
+        # entirely. The environment always uses the standard Jinja delimiters
+        # (see `_get_jinja_env`) and `keep_trailing_newline=True`, so if none
+        # of `{{`, `{%` or `{#` appear then the rendered output is exactly the
+        # input, there can be no undefined variables, and the file is a single
+        # literal slice (matching what `slice_file` would return). We only
+        # skip when no macro or library loading is configured, because
+        # loading macros (from config or from a path) and loading libraries
+        # (from `library_path`) is validated at construction time and can
+        # raise user-facing errors which we must preserve. An empty `in_str`
+        # is excluded because `TemplatedFile`'s default single-slice
+        # construction produces a zero-length literal slice, which the
+        # coverage check in `process_with_variants` treats as "uncovered" and
+        # uses to synthesise a spurious extra variant.
+        if (
+            in_str
+            and not re.search(r"\{[{%#]", in_str)
+            and not self._get_jinja_env_kwargs(config)
+            and not self._get_macros_path(config, "load_macros_from_path")
+            and not config.get_section((self.templater_selector, self.name, "macros"))
+            and not config.get("library_path")
+            and not config.get_section(
+                (self.templater_selector, self.name, "library_path")
+            )
+        ):
+            return TemplatedFile(in_str, fname=fname), []
+
         env, live_context, render_func = self.construct_render_func(
             fname=fname, config=config
         )
@@ -844,7 +1016,7 @@ class JinjaTemplater(PythonTemplater):
 
         templater_logger.info("Slicing File Template")
         templater_logger.debug("    Raw String: %r", raw_str[:80])
-        analyzer = self._get_jinja_analyzer(raw_str, self._get_jinja_env())
+        analyzer = self._get_jinja_analyzer(raw_str, self._get_jinja_env(config))
         tracer = analyzer.analyze(render_func)
         trace = tracer.trace(append_to_templated=append_to_templated)
         return trace.raw_sliced, trace.sliced_file, trace.templated_str
@@ -942,6 +1114,7 @@ class JinjaTemplater(PythonTemplater):
         in_str: str,
         render_func: Callable[[str], str],
         uncovered_slices: set[int],
+        config: Optional[FluffConfig] = None,
         append_to_templated: str = "",
     ) -> Iterator[tuple[list[RawFileSlice], list[TemplatedFileSlice], str]]:
         """Address uncovered slices by tweaking the template to hit them.
@@ -954,10 +1127,13 @@ class JinjaTemplater(PythonTemplater):
                 slices we'll attempt to hit by modifying the template. NOTE: These are
                 indices in the _sequence of slices_, not _character indices_ in the
                 raw source file.
+            config (:obj:`FluffConfig`, optional): Config so the analyzer uses the
+                configured Jinja delimiters when building variants.
             append_to_templated (:obj:`str`, optional): Optional string to append
                 to the templated file.
         """
-        analyzer = self._get_jinja_analyzer(in_str, self._get_jinja_env())
+        env = self._get_jinja_env(config)
+        analyzer = self._get_jinja_analyzer(in_str, env)
         tracer_copy = analyzer.analyze(render_func)
 
         max_variants_generated = 10
@@ -988,7 +1164,10 @@ class JinjaTemplater(PythonTemplater):
                     # hardcoded value that hits the target slice in the template
                     # (here that is options[0]).
                     new_value = "True" if options[0] == branch + 1 else "False"
-                    new_source = f"{{% {raw_file_slice.tag} {new_value} %}}"
+                    new_source = (
+                        f"{env.block_start_string} {raw_file_slice.tag} "
+                        f"{new_value} {env.block_end_string}"
+                    )
                     tracer_trace.raw_slice_info[
                         raw_file_slice
                     ].alternate_code = new_source
@@ -1012,9 +1191,7 @@ class JinjaTemplater(PythonTemplater):
             # those.
             variant_raw_str = "".join(variant_key)
             if variant_raw_str not in variants:
-                analyzer = self._get_jinja_analyzer(
-                    variant_raw_str, self._get_jinja_env()
-                )
+                analyzer = self._get_jinja_analyzer(variant_raw_str, env)
                 tracer_trace = analyzer.analyze(render_func)
                 try:
                     trace = tracer_trace.trace(
@@ -1113,12 +1290,19 @@ class JinjaTemplater(PythonTemplater):
             "Uncovered literals correspond to slices %s", uncovered_literal_idxs
         )
 
+        # If every literal is already covered, there's no unreached code to
+        # find, so there are no variants beyond the one already yielded above.
+        # Skip building a render function entirely in that case (e.g. a
+        # literal-only file handled by the fast path in `process()`).
+        if not uncovered_literal_idxs:
+            return
+
         # NOTE: No validation required as all validation done in the `.process()`
         # call above.
         _, _, render_func = self.construct_render_func(fname=fname, config=config)
 
         for raw_sliced, sliced_file, templated_str in self._handle_unreached_code(
-            in_str, render_func, uncovered_literal_idxs
+            in_str, render_func, uncovered_literal_idxs, config=config
         ):
             yield (
                 TemplatedFile(
@@ -1275,4 +1459,71 @@ class DBTTestExtension(Extension):
         parser.parse_signature(node)
         node.name = f"test_{test_name}"
         node.body = parser.parse_statements(("name:endtest",), drop_needle=True)
+        return node
+
+
+class DBTMaterializationExtension(Extension):
+    """Jinja extension to handle the dbt materialization tag.
+
+    dbt defines custom materializations with a block of the form
+    ``{% materialization <name>, adapter='<adapter>' %}`` (or ``default``
+    instead of ``adapter=...``), which it compiles into a macro called
+    ``materialization_<name>_<adapter>``.
+    """
+
+    tags = {"materialization"}
+
+    def parse(self, parser: jinja2.parser.Parser) -> jinja2.nodes.Macro:
+        """Parses out the contents of the materialization tag."""
+        node = jinja2.nodes.Macro(lineno=next(parser.stream).lineno)
+        materialization_name = parser.parse_assign_target(name_only=True).name
+        adapter_name = "default"
+        node.args = []
+        node.defaults = []
+
+        while parser.stream.skip_if("comma"):
+            target = parser.parse_assign_target(name_only=True)
+            if target.name == "default":
+                continue
+            elif target.name == "adapter":
+                parser.stream.expect("assign")
+                adapter = parser.parse_expression()
+                if not isinstance(adapter, jinja2.nodes.Const):
+                    parser.fail(
+                        "The adapter of a materialization must be a literal.",
+                        adapter.lineno,
+                    )
+                if (
+                    not isinstance(adapter.value, str)
+                    or not adapter.value.isidentifier()
+                ):
+                    parser.fail(
+                        f"Invalid adapter name {adapter.value!r} for materialization "
+                        f"{materialization_name!r}. Adapter names must be valid "
+                        "identifiers.",
+                        adapter.lineno,
+                    )
+                adapter_name = adapter.value
+            elif target.name == "supported_languages":
+                # dbt passes this to the materialization macro as a parameter.
+                target.set_ctx("param")
+                node.args.append(target)
+                parser.stream.expect("assign")
+                node.defaults.append(parser.parse_expression())
+            else:
+                parser.fail(
+                    f"Unexpected argument {target.name!r} for materialization "
+                    f"{materialization_name!r}.",
+                    target.lineno,
+                )
+
+        if not any(arg.name == "supported_languages" for arg in node.args):
+            # Like dbt, default to a materialization which only supports SQL.
+            node.args.append(jinja2.nodes.Name("supported_languages", "param"))
+            node.defaults.append(jinja2.nodes.List([jinja2.nodes.Const("sql")]))
+
+        node.name = f"materialization_{materialization_name}_{adapter_name}"
+        node.body = parser.parse_statements(
+            ("name:endmaterialization",), drop_needle=True
+        )
         return node

@@ -41,6 +41,30 @@ my_where_dict = {"field_1": 1, "field_2": 2}
 a_macro_def = {% macro my_macro(n) %}{{ n }} + {{ n * 2 }}{% endmacro %}
 ```
 
+## Custom Jinja Delimiters
+
+By default, Jinja uses `{{ }}` for variables, `{% %}` for blocks, and
+`{# #}` for comments. Some tools use different delimiters — for example,
+[Snowflake CLI](https://docs.snowflake.com/en/developer-guide/snowflake-cli/project-definitions/use-sql-variables)
+uses `<% varname %>` for variable substitution.
+
+SQLFluff exposes Jinja's delimiter config options so you can lint files
+that use non-standard delimiters:
+
+```ini
+[sqlfluff:templater:jinja]
+variable_start_string = <%
+variable_end_string = %>
+```
+
+All six Jinja delimiter options are supported:
+
+- `variable_start_string` / `variable_end_string` (default: `{{ }}`)
+- `block_start_string` / `block_end_string` (default: `{% %}`)
+- `comment_start_string` / `comment_end_string` (default: `{# #}`)
+
+Each can be set independently. Unset options fall back to Jinja defaults.
+
 ## Complex Jinja Variable Templating
 
 Apart from the Generic variable templating that is supported for all
@@ -200,6 +224,34 @@ projects. In particular it provides mock objects for:
 * *config*: A regularly used macro in [dbt](https://www.getdbt.com/) to set configuration values. For
   linting purposes, this makes no difference and so the provided macro simply
   returns nothing.
+
+With `apply_dbt_builtins = True`, the Jinja templater also provides `fromjson(string,
+default=None)` and `tojson(value, default=None, sort_keys=False)` for converting
+between JSON strings and Python objects. These follow dbt's JSON helpers: a
+`ValueError`, such as invalid JSON or a circular reference, returns `default`;
+invalid argument types still raise `TypeError`. Configured macros and context
+values can override these helpers.
+
+```jinja
+{% set columns = fromjson('["a", "b"]') %}
+SELECT {{ columns | join(', ') }} FROM my_table
+```
+
+The same configuration also enables dbt's `fromyaml(value, default=None)` and
+`toyaml(value, default=None, sort_keys=False)` helpers for YAML. They use safe YAML
+loading and dumping. Invalid YAML and values that cannot be represented as safe
+YAML return `default`. Serialization preserves dictionary insertion order unless
+`sort_keys=True` is passed. Configured macros and context values can override
+these helpers too.
+
+```jinja
+{% set columns = fromyaml('[a, b]') %}
+SELECT {{ columns | join(', ') }} FROM my_table
+```
+
+It also understands the dbt `{% test %}` and `{% materialization %}` blocks,
+so files which define generic tests or custom materializations can be linted
+like other macro files.
 
 ::: tip NOTE
 If there are other builtin macros which would make your life easier,
