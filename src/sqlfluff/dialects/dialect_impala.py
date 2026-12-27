@@ -853,7 +853,7 @@ class DropRoleStatementSegment(ansi.DropRoleStatementSegment):
 
 
 class InsertStatementSegment(BaseSegment):
-    """Impala `INSERT` with hints and VALUES."""
+    """Impala `INSERT` with bracket shuffle hints and VALUES."""
 
     type = "insert_statement"
 
@@ -871,11 +871,11 @@ class InsertStatementSegment(BaseSegment):
     match_grammar = Sequence(
         Ref("WithCompoundStatementSegment", optional=True),
         "INSERT",
-        Ref("ImpalaHintClauseGrammar", optional=True),
+        Ref("ImpalaBracketHintGrammar", optional=True),
         _insert_target,
         OneOf(
             Sequence(
-                Ref("ImpalaHintClauseGrammar", optional=True),
+                Ref("ImpalaBracketHintGrammar", optional=True),
                 Ref("SelectableGrammar"),
             ),
             Ref("ValuesClauseSegment"),
