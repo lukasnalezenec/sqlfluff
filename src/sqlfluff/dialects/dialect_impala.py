@@ -606,6 +606,40 @@ class CreateRoleStatementSegment(ansi.CreateRoleStatementSegment):
     )
 
 
+class ValuesClauseSegment(ansi.ValuesClauseSegment):
+    """A `VALUES` clause like in `INSERT` and `SELECT` for Impala.
+
+    See: https://impala.apache.org/docs/build/html/topics/impala_values.html
+    """
+
+    type = "values_clause"
+    match_grammar: Matchable = Sequence(
+        "VALUES",
+        Indent,
+        Delimited(
+            Sequence(
+                Bracketed(
+                    Delimited(
+                        "DEFAULT",
+                        Sequence(
+                            OneOf(
+                                "DEFAULT",
+                                Ref("LiteralGrammar"),
+                                Ref("ExpressionSegment"),
+                            ),
+                            Ref("AliasExpressionSegment"),
+                        ),
+                        Ref("LiteralGrammar"),
+                        Ref("ExpressionSegment"),
+                    ),
+                    parse_mode=ParseMode.GREEDY,
+                ),
+            ),
+        ),
+        Dedent,
+    )
+
+
 class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
     """Impala `ALTER TABLE` variants."""
 
@@ -1294,18 +1328,21 @@ class ShutdownStatementSegment(BaseSegment):
     match_grammar = Sequence(
         Ref("ColonSegment"),
         "SHUTDOWN",
-        Bracketed(
-            Delimited(
-                OneOf(
-                    Sequence(
+        OneOf(
+            Bracketed(
+                Delimited(
+                    OneOf(
+                        Sequence(
+                            Ref("SingleIdentifierGrammar"),
+                            Ref("ColonSegment"),
+                            Ref("NumericLiteralSegment"),
+                        ),
                         Ref("SingleIdentifierGrammar"),
-                        Ref("ColonSegment"),
                         Ref("NumericLiteralSegment"),
                     ),
-                    Ref("SingleIdentifierGrammar"),
-                    Ref("NumericLiteralSegment"),
                 ),
             ),
+            Bracketed(),  # Allows empty parentheses, e.g. :SHUTDOWN();
             optional=True,
         ),
     )

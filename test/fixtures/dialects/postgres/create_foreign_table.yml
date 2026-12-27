@@ -3,7 +3,7 @@
 # computed by SQLFluff when running the tests. Please run
 # `python test/generate_parse_fixture_yml.py`  to generate them after adding or
 # altering SQL files.
-_hash: cdcbe24329fb7f0e321e4ad584f94a5d6e918340c17cc53d61af8dedc57a473d
+_hash: c15f92228550d3024ca850507b5d1b1d39739d654963fe6de6b6bd1cfe5024b0
 file:
 - statement:
     create_foreign_table_statement:
@@ -100,15 +100,14 @@ file:
         - keyword: GENERATED
         - keyword: ALWAYS
         - keyword: AS
-        - expression:
-            bracketed:
-              start_bracket: (
-              expression:
-                column_reference:
-                  naked_identifier: simple_column
-                binary_operator: '*'
-                numeric_literal: '2'
-              end_bracket: )
+        - bracketed:
+            start_bracket: (
+            expression:
+              column_reference:
+                naked_identifier: simple_column
+              binary_operator: '*'
+              numeric_literal: '2'
+            end_bracket: )
         - keyword: STORED
       - comma: ','
       - column_reference:
@@ -802,15 +801,14 @@ file:
         - keyword: GENERATED
         - keyword: ALWAYS
         - keyword: AS
-        - expression:
-            bracketed:
-              start_bracket: (
-              expression:
-                column_reference:
-                  naked_identifier: simple_column
-                binary_operator: '*'
-                numeric_literal: '2'
-              end_bracket: )
+        - bracketed:
+            start_bracket: (
+            expression:
+              column_reference:
+                naked_identifier: simple_column
+              binary_operator: '*'
+              numeric_literal: '2'
+            end_bracket: )
         - keyword: STORED
       - comma: ','
       - column_reference:
@@ -980,4 +978,80 @@ file:
     - keyword: SERVER
     - server_reference:
         naked_identifier: a_server
+- statement_terminator: ;
+- statement:
+    create_foreign_table_statement:
+    - keyword: CREATE
+    - keyword: FOREIGN
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: measurements
+    - bracketed:
+      - start_bracket: (
+      - column_reference:
+          naked_identifier: city
+      - data_type:
+          keyword: text
+      - keyword: OPTIONS
+      - bracketed:
+          start_bracket: (
+          quoted_identifier: '"force_not_null"'
+          quoted_literal: "'true'"
+          end_bracket: )
+      - comma: ','
+      - column_reference:
+          naked_identifier: peak
+      - data_type:
+          keyword: int
+      - end_bracket: )
+    - keyword: SERVER
+    - server_reference:
+        naked_identifier: files
+    - keyword: OPTIONS
+    - bracketed:
+      - start_bracket: (
+      - naked_identifier_all: filename
+      - quoted_literal: "'/data/measurements.csv'"
+      - comma: ','
+      - naked_identifier_all: format
+      - quoted_literal: "'csv'"
+      - comma: ','
+      - naked_identifier_all: 'null'
+      - quoted_literal: "''"
+      - end_bracket: )
+- statement_terminator: ;
+- statement:
+    create_foreign_table_statement:
+    - keyword: CREATE
+    - keyword: FOREIGN
+    - keyword: TABLE
+    - table_reference:
+        naked_identifier: measurements_dumped
+    - bracketed:
+      - start_bracket: (
+      - column_reference:
+          naked_identifier: city
+      - data_type:
+          keyword: text
+      - comma: ','
+      - column_reference:
+          naked_identifier: peak
+      - data_type:
+          keyword: int
+      - end_bracket: )
+    - keyword: SERVER
+    - server_reference:
+        naked_identifier: files
+    - keyword: OPTIONS
+    - bracketed:
+      - start_bracket: (
+      - naked_identifier_all: filename
+      - quoted_literal: "'/data/measurements.csv'"
+      - comma: ','
+      - naked_identifier_all: format
+      - quoted_literal: "'csv'"
+      - comma: ','
+      - quoted_identifier: '"null"'
+      - quoted_literal: "''"
+      - end_bracket: )
 - statement_terminator: ;

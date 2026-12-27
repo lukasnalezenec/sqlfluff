@@ -170,7 +170,24 @@ postgres_dialect.insert_lexer_matchers(
             r"[bBxX]'[0-9a-fA-F]*'",
             CodeSegment,
         ),
+        # Hexadecimal, octal and binary integers (Postgres 16), e.g. 0x1F, 0o17,
+        # 0b101. An underscore may come before any digit, including the first one
+        # after the prefix (e.g. 0x_FF, 0o_1_755), as in scan.l.
+        # The negative lookahead stops a match that runs into a word, e.g. 0x1Fz.
+        # https://www.postgresql.org/docs/16/sql-syntax-lexical.html#SQL-SYNTAX-CONSTANTS-NUMERIC
+        RegexLexer(
+            "non_decimal_integer_literal",
+            r"0(?:[xX](?:_?[0-9a-fA-F])+|[oO](?:_?[0-7])+|[bB](?:_?[01])+)(?![\w$])",
+            LiteralSegment,
+            segment_kwargs={"type": "numeric_literal"},
+        ),
         StringLexer("full_text_search_operator", "!!", SymbolSegment),
+        # `#` and `##` are operators in PostgreSQL, not comments as in ANSI. After
+        # the JSON operators, so that `#>`, `#>>` and `#-` lex as one.
+        RegexLexer("hash", r"##?", CodeSegment),
+        # `^@` is the starts-with operator. Before the ANSI `^`, which would
+        # otherwise split it into `^` and `@`.
+        StringLexer("starts_with_operator", "^@", SymbolSegment),
     ],
     before="like_operator",
 )
@@ -271,7 +288,7 @@ postgres_dialect.patch_lexer_matchers(
             "inline_comment",
             r"(--)[^\n]*",
             CommentSegment,
-            segment_kwargs={"trim_start": ("--")},
+            segment_kwargs={"trim_start": ("--",)},
         ),
         # In Postgres, the only escape character is ' for single quote strings
         RegexLexer(
@@ -381,6 +398,29 @@ postgres_dialect.sets("unreserved_keywords").difference_update(
     get_keywords(postgres_keywords, "not-keyword")
 )
 
+# Track the `col_name_keyword` class (PostgreSQL's
+# `non-reserved-(cannot-be-function-or-type)` keywords, e.g. BETWEEN) in a
+# dedicated dialect set. These may not be used as a bare data type name.
+# Storing them in a set (rather than closing over `postgres_keywords`
+# directly) lets child dialects such as Greenplum extend the exclusion with
+# their own `cannot-be-function-or-type` keywords. See issue #6430.
+postgres_dialect.sets("cannot_be_type_keywords").update(
+    get_keywords(postgres_keywords, "non-reserved-(cannot-be-function-or-type)")
+)
+
+# `SOURCE` and `TARGET` are not PostgreSQL keywords in general, but the
+# `MERGE ... WHEN NOT MATCHED BY {SOURCE,TARGET}` clauses (added in PostgreSQL
+# 17) need them. Register them as unreserved so they remain usable as ordinary
+# identifiers (e.g. a table aliased `AS source`) while the merge grammar can
+# still match them.
+postgres_dialect.sets("unreserved_keywords").update(["SOURCE", "TARGET"])
+
+# `MAINTAIN` (PostgreSQL 17) is a privilege name rather than a keyword, and
+# `PARAMETER` (PostgreSQL 15) is only needed for `GRANT ... ON PARAMETER`.
+# Register them as unreserved so the GRANT/REVOKE grammar can match them while
+# they stay usable as ordinary identifiers.
+postgres_dialect.sets("unreserved_keywords").update(["MAINTAIN", "PARAMETER"])
+
 # Add datetime units
 postgres_dialect.sets("datetime_units").update(
     [
@@ -427,6 +467,16 @@ postgres_dialect.sets("date_part_function_name").clear()
 postgres_dialect.sets("value_table_functions").update(["UNNEST", "GENERATE_SERIES"])
 
 postgres_dialect.add(
+    # PostgreSQL 18 temporal foreign keys mark the range column with PERIOD.
+    # https://www.postgresql.org/docs/18/sql-createtable.html
+    BracketedForeignKeyColumnReferenceListGrammar=Bracketed(
+        Delimited(
+            OneOf(
+                Sequence("PERIOD", Ref("ColumnReferenceSegment")),
+                Ref("ColumnReferenceSegment"),
+            )
+        )
+    ),
     JsonOperatorSegment=TypedParser(
         "json_operator", SymbolSegment, type="binary_operator"
     ),
@@ -439,7 +489,115 @@ postgres_dialect.add(
     PgTrgmOperatorSegment=TypedParser(
         "pg_trgm_operator", SymbolSegment, type="binary_operator"
     ),
+    # `#` is the bitwise XOR of integers and bit strings, and the point where two
+    # geometric objects intersect. `##` is the closest point of one to the other.
+    HashOperatorSegment=TypedParser("hash", SymbolSegment, type="binary_operator"),
+    # `text ^@ text` is true if the first string starts with the second.
+    # https://www.postgresql.org/docs/current/functions-string.html
+    StartsWithOperatorSegment=TypedParser(
+        "starts_with_operator", SymbolSegment, type="comparison_operator"
+    ),
     SimpleGeometryGrammar=AnyNumberOf(Ref("NumericLiteralSegment")),
+    # The arguments of FETCH and MOVE: [ direction ] [ FROM | IN ] cursor_name
+    # Two alternatives, so that a cursor named like a direction keyword
+    # (`FETCH next;`) is read as the cursor name.
+    # https://www.postgresql.org/docs/current/sql-fetch.html
+    CursorFetchArgumentsGrammar=OneOf(
+        Sequence(
+            Ref("CursorDirectionSegment"),
+            OneOf("FROM", "IN", optional=True),
+            Ref("ObjectReferenceSegment"),
+        ),
+        Sequence(
+            OneOf("FROM", "IN", optional=True),
+            Ref("ObjectReferenceSegment"),
+        ),
+    ),
+    # The transaction modes of BEGIN, START TRANSACTION, SET TRANSACTION and
+    # SET SESSION CHARACTERISTICS. The SQL standard puts commas between them, but
+    # PostgreSQL also accepts them without (see the notes in the SET TRANSACTION
+    # docs).
+    # https://www.postgresql.org/docs/current/sql-set-transaction.html
+    TransactionModeListGrammar=Sequence(
+        Ref("TransactionModeGrammar"),
+        AnyNumberOf(
+            Sequence(Ref("CommaSegment", optional=True), Ref("TransactionModeGrammar")),
+        ),
+    ),
+    TransactionModeGrammar=OneOf(
+        Sequence(
+            "ISOLATION",
+            "LEVEL",
+            OneOf(
+                "SERIALIZABLE",
+                Sequence("REPEATABLE", "READ"),
+                Sequence("READ", OneOf("COMMITTED", "UNCOMMITTED")),
+            ),
+        ),
+        Sequence("READ", OneOf("WRITE", "ONLY")),
+        Sequence(Ref.keyword("NOT", optional=True), "DEFERRABLE"),
+    ),
+    # The query of `DECLARE ... CURSOR FOR`: a SELECT or VALUES command, in any
+    # number of brackets, e.g. `((SELECT 1))`.
+    # https://www.postgresql.org/docs/current/sql-declare.html
+    CursorQueryGrammar=OneOf(
+        Ref("WithCompoundStatementSegment"),
+        Ref("SelectStatementSegment"),
+        Ref("SetExpressionSegment"),
+        Ref("ValuesClauseSegment"),
+        Bracketed(Ref("CursorQueryGrammar")),
+    ),
+    # SQL/JSON ON EMPTY / ON ERROR behaviour. PostgreSQL's grammar accepts any
+    # behaviour in every position and only rejects unsupported ones at analysis.
+    # https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-TABLE
+    JsonBehaviourGrammar=OneOf(
+        "ERROR",
+        "NULL",
+        "TRUE",
+        "FALSE",
+        "UNKNOWN",
+        Sequence("EMPTY", OneOf("ARRAY", "OBJECT", optional=True)),
+        Sequence("DEFAULT", Ref("ExpressionSegment")),
+    ),
+    # Shared clauses of the SQL/JSON query functions and JSON_TABLE.
+    # https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-QUERYING
+    JsonFormatClauseGrammar=Sequence(
+        "FORMAT",
+        "JSON",
+        Sequence("ENCODING", Ref("SingleIdentifierGrammar"), optional=True),
+    ),
+    JsonValueExpressionGrammar=Sequence(
+        Ref("ExpressionSegment"),
+        Ref("JsonFormatClauseGrammar", optional=True),
+    ),
+    JsonPassingClauseGrammar=Sequence(
+        "PASSING",
+        Delimited(
+            Sequence(
+                Ref("JsonValueExpressionGrammar"),
+                "AS",
+                Ref("SingleIdentifierGrammar"),
+            ),
+        ),
+    ),
+    JsonReturningClauseGrammar=Sequence(
+        "RETURNING",
+        Ref("DatatypeSegment"),
+        Ref("JsonFormatClauseGrammar", optional=True),
+    ),
+    JsonWrapperClauseGrammar=Sequence(
+        OneOf(
+            "WITHOUT",
+            Sequence("WITH", OneOf("CONDITIONAL", "UNCONDITIONAL", optional=True)),
+        ),
+        Ref.keyword("ARRAY", optional=True),
+        "WRAPPER",
+    ),
+    JsonQuotesClauseGrammar=Sequence(
+        OneOf("KEEP", "OMIT"),
+        "QUOTES",
+        Sequence("ON", "SCALAR", "STRING", optional=True),
+    ),
     # N.B. this MultilineConcatenateDelimiterGrammar is only created
     # to parse multiline-concatenated string literals
     # and shouldn't be used in other contexts.
@@ -490,6 +648,8 @@ postgres_dialect.add(
         #     { unreserved_keyword | type_func_name_keyword | IDENT }
         # We'll just match any normal code/keyword string here to keep it simple.
         Ref("PropertiesNakedIdentifierSegment"),
+        # A qualified name, like `pg_catalog.snowball`, as pg_dump writes it.
+        Ref("ObjectReferenceSegment"),
     ),
     CascadeRestrictGrammar=OneOf("CASCADE", "RESTRICT"),
     ExtendedTableReferenceGrammar=OneOf(
@@ -501,23 +661,143 @@ postgres_dialect.add(
     OnKeywordAsIdentifierSegment=StringParser(
         "ON", IdentifierSegment, type="naked_identifier"
     ),
+    # A boolean option value: TRUE, ON or 1 enable the option, and FALSE, OFF
+    # or 0 disable it.
+    # https://www.postgresql.org/docs/current/sql-explain.html
+    OptionBooleanGrammar=OneOf(
+        Ref("BooleanLiteralGrammar"),
+        "ON",
+        "OFF",
+        Ref("NumericLiteralSegment"),
+    ),
     DollarNumericLiteralSegment=TypedParser(
         "dollar_numeric_literal", LiteralSegment, type="dollar_numeric_literal"
     ),
+    # The target in SET STATISTICS: a signed integer, or DEFAULT (Postgres 17).
+    # gram.y set_statistics_value, used by ALTER TABLE, ALTER INDEX,
+    # ALTER MATERIALIZED VIEW, ALTER FOREIGN TABLE and ALTER STATISTICS.
+    # https://www.postgresql.org/docs/17/sql-altertable.html
+    StatisticsTargetGrammar=OneOf(
+        Sequence(
+            Ref("SignedSegmentGrammar", optional=True),
+            Ref("IntegerLiteralSegment"),
+        ),
+        "DEFAULT",
+    ),
+    # An integer literal, as ICONST in scan.l: decimal digits with optional `_`
+    # separators, or a hexadecimal, octal or binary integer (Postgres 16, lexed
+    # by `non_decimal_integer_literal`). Fractions and exponents (`0.5`, `1e2`)
+    # are not integers. The prefixed forms come first so that `0x1F` is not cut
+    # short at `0`.
+    IntegerLiteralSegment=RegexParser(
+        r"0[xX](?:_?[0-9a-fA-F])+|0[oO](?:_?[0-7])+|0[bB](?:_?[01])+"
+        r"|[0-9]+(?:_[0-9]+)*",
+        LiteralSegment,
+        type="numeric_literal",
+    ),
     ForeignDataWrapperGrammar=Sequence("FOREIGN", "DATA", "WRAPPER"),
-    OptionsListGrammar=Sequence(
-        Delimited(Ref("NakedIdentifierFullSegment"), Ref("QuotedLiteralSegment"))
+    # The options of the OPTIONS clause: `name 'value' [, ...]`. The name can be
+    # any word, even a reserved keyword like `null`, or a quoted identifier, which
+    # is how pg_dump writes the ones PostgreSQL reserves (`"user" 'bob'`).
+    # https://www.postgresql.org/docs/current/sql-createforeigntable.html
+    OptionsListGrammar=Delimited(
+        Sequence(
+            OneOf(Ref("NakedIdentifierFullSegment"), Ref("QuotedIdentifierSegment")),
+            Ref("QuotedLiteralSegment"),
+        )
     ),
-    OptionsGrammar=Sequence(
-        "OPTIONS", Bracketed(AnyNumberOf(Ref("OptionsListGrammar")))
+    OptionsGrammar=Sequence("OPTIONS", Bracketed(Ref("OptionsListGrammar"))),
+    # The OPTIONS clause of the ALTER statements for foreign objects, which can
+    # add, set or drop each option. `DROP` takes only the name.
+    # https://www.postgresql.org/docs/current/sql-alterforeigntable.html
+    AlterOptionsGrammar=Sequence(
+        "OPTIONS",
+        Bracketed(
+            Delimited(
+                OneOf(
+                    Sequence(
+                        OneOf("ADD", "SET"),
+                        Ref("AlterOptionNameGrammar"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Sequence("DROP", Ref("AlterOptionNameGrammar")),
+                    # No ADD, SET or DROP means ADD. This also lets an option be
+                    # called `add`, `set` or `drop`, as in PostgreSQL.
+                    Sequence(
+                        Ref("AlterOptionNameGrammar"), Ref("QuotedLiteralSegment")
+                    ),
+                )
+            )
+        ),
     ),
+    AlterOptionNameGrammar=OneOf(
+        Ref("SingleIdentifierGrammar"),
+        # A reserved keyword, like `null` or `select`.
+        Ref("NakedIdentifierFullSegment"),
+    ),
+    # The HANDLER and VALIDATOR clauses of CREATE and ALTER FOREIGN DATA WRAPPER.
+    # PostgreSQL accepts them in any order.
+    # https://www.postgresql.org/docs/current/sql-createforeigndatawrapper.html
+    ForeignDataWrapperFunctionGrammar=OneOf(
+        Sequence("HANDLER", Ref("FunctionNameSegment")),
+        Sequence("NO", "HANDLER"),
+        Sequence("VALIDATOR", Ref("FunctionNameSegment")),
+        Sequence("NO", "VALIDATOR"),
+    ),
+    # https://www.postgresql.org/docs/17/sql-createtable.html
+    # https://www.postgresql.org/docs/17/sql-altertable.html
+    ColumnStorageModeGrammar=OneOf("PLAIN", "EXTERNAL", "EXTENDED", "MAIN", "DEFAULT"),
     CreateUserMappingGrammar=Sequence("CREATE", "USER", "MAPPING"),
     SessionInformationUserFunctionsGrammar=OneOf(
         "USER", "CURRENT_ROLE", "CURRENT_USER", "SESSION_USER"
     ),
+    # A role, as in `OWNER TO`. The keywords come first, so that `CURRENT_USER`,
+    # which this dialect doesn't reserve, parses as a keyword, not a role name.
+    # Unlike SessionInformationUserFunctionsGrammar, there's no `USER`, which
+    # isn't a role specification.
+    # https://www.postgresql.org/docs/current/sql-alterrole.html
+    RoleSpecificationGrammar=OneOf(
+        "CURRENT_ROLE",
+        "CURRENT_USER",
+        "SESSION_USER",
+        Ref("RoleReferenceSegment"),
+    ),
+    # The user of CREATE, ALTER and DROP USER MAPPING. The keywords come first,
+    # so that `USER` and `CURRENT_USER` parse as keywords rather than as role names.
+    UserMappingUserGrammar=OneOf(
+        "PUBLIC",
+        Ref("SessionInformationUserFunctionsGrammar"),
+        Ref("SingleIdentifierGrammar"),
+    ),
     ImportForeignSchemaGrammar=Sequence("IMPORT", "FOREIGN", "SCHEMA"),
     CreateForeignTableGrammar=Sequence("CREATE", "FOREIGN", "TABLE"),
     IntervalUnitsGrammar=OneOf("YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"),
+    # The fields that restrict an interval, in its type and after an interval
+    # literal. Only SECOND takes a precision.
+    # https://www.postgresql.org/docs/current/datatype-datetime.html#DATATYPE-INTERVAL-INPUT
+    IntervalSecondGrammar=Sequence(
+        "SECOND", Bracketed(Ref("NumericLiteralSegment"), optional=True)
+    ),
+    IntervalFieldsGrammar=OneOf(
+        Sequence("YEAR", Sequence("TO", "MONTH", optional=True)),
+        "MONTH",
+        Sequence(
+            "DAY",
+            Sequence(
+                "TO",
+                OneOf("HOUR", "MINUTE", Ref("IntervalSecondGrammar")),
+                optional=True,
+            ),
+        ),
+        Sequence(
+            "HOUR",
+            Sequence(
+                "TO", OneOf("MINUTE", Ref("IntervalSecondGrammar")), optional=True
+            ),
+        ),
+        Sequence("MINUTE", Sequence("TO", Ref("IntervalSecondGrammar"), optional=True)),
+        Ref("IntervalSecondGrammar"),
+    ),
     WalrusOperatorSegment=StringParser(":=", SymbolSegment, type="assignment_operator"),
     # Colon prefix for psql variables (:var, :'var', :"var"). Distinct from
     # ColonSegment so the global `spacing_before = touch` on type "colon"
@@ -555,10 +835,84 @@ postgres_dialect.add(
         Ref("JsonTypeGrammar", optional=True),
         Ref("JsonUniqueKeysGrammar", optional=True),
     ),
+    # PostgreSQL 18 allows RETURNING to rename the OLD and NEW row references.
+    # https://www.postgresql.org/docs/18/sql-update.html
+    ReturningOldNewAliasesGrammar=Sequence(
+        "WITH",
+        Bracketed(
+            Delimited(
+                Sequence(
+                    OneOf("OLD", "NEW"),
+                    "AS",
+                    Ref("SingleIdentifierGrammar"),
+                ),
+            ),
+        ),
+    ),
+    # `RENAME TO` and `SET SCHEMA` of a text search dictionary, parser or template.
+    TextSearchObjectRenameOrSetSchemaGrammar=OneOf(
+        Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+        Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+    ),
+    # An operator with its argument types, like `public.=== (box, box)`. A
+    # prefix operator has no left argument: `- (NONE, integer)`.
+    OperatorSignatureGrammar=Sequence(
+        Ref("OperatorNameSegment"),
+        Bracketed(
+            OneOf("NONE", Ref("DatatypeSegment")),
+            Ref("CommaSegment"),
+            Ref("DatatypeSegment"),
+        ),
+    ),
+    # An `OPERATOR` or `FUNCTION` member of an operator class or family, as
+    # used by `CREATE OPERATOR CLASS` and `ALTER OPERATOR FAMILY ... ADD`.
+    OperatorClassMemberGrammar=OneOf(
+        Sequence(
+            "OPERATOR",
+            Ref("NumericLiteralSegment"),
+            OneOf(
+                Ref("OperatorNameSegment"),
+                Ref("QualifiedOperatorSegment"),
+            ),
+            Bracketed(Delimited(Ref("DatatypeSegment")), optional=True),
+            OneOf(
+                Sequence("FOR", "SEARCH"),
+                Sequence(
+                    "FOR",
+                    "ORDER",
+                    "BY",
+                    Ref("OperatorFamilyReferenceSegment"),
+                ),
+                optional=True,
+            ),
+        ),
+        Sequence(
+            "FUNCTION",
+            Ref("NumericLiteralSegment"),
+            Bracketed(Delimited(Ref("DatatypeSegment")), optional=True),
+            Ref("FunctionNameSegment"),
+            Bracketed(Delimited(Ref("DatatypeSegment")), optional=True),
+        ),
+    ),
 )
 
 postgres_dialect.replace(
     LikeGrammar=OneOf("LIKE", "ILIKE", Sequence("SIMILAR", "TO")),
+    # PostgreSQL 16 role membership options, e.g.
+    # `WITH ADMIN OPTION, INHERIT FALSE, SET TRUE`. OPTION is a synonym for TRUE.
+    # https://www.postgresql.org/docs/16/sql-grant.html
+    GrantRoleOptionsGrammar=Sequence(
+        "WITH",
+        Delimited(
+            Sequence(
+                OneOf("ADMIN", "INHERIT", "SET"),
+                OneOf("OPTION", Ref("BooleanLiteralGrammar")),
+            )
+        ),
+    ),
+    ArithmeticBinaryOperatorGrammar=ansi_dialect.get_grammar(
+        "ArithmeticBinaryOperatorGrammar"
+    ).copy(insert=[Ref("HashOperatorSegment")]),
     StringBinaryOperatorGrammar=OneOf(Ref("ConcatSegment"), "COLLATE"),
     BaseExpressionElementGrammar=OneOf(
         ansi_dialect.get_grammar("BaseExpressionElementGrammar"),
@@ -580,6 +934,7 @@ postgres_dialect.replace(
         Ref("LessThanOrEqualToSegment"),
         Ref("NotEqualToSegment"),
         Ref("LikeOperatorSegment"),
+        Ref("StartsWithOperatorSegment"),
         Sequence("IS", "DISTINCT", "FROM"),
         Sequence("IS", "NOT", "DISTINCT", "FROM"),
         Ref("OverlapSegment"),
@@ -605,6 +960,31 @@ postgres_dialect.replace(
             casefold=str.lower,
         )
     ),
+    DatatypeIdentifierSegment=SegmentGenerator(
+        # A user-defined type name. Per the PostgreSQL grammar a type name is
+        # `unreserved_keyword | type_func_name_keyword | IDENT`; crucially it may
+        # NOT be a `col_name_keyword` (the `cannot-be-function-or-type` class,
+        # e.g. BETWEEN). Built-in types such as INT/VARCHAR are matched by
+        # explicit branches in DatatypeSegment before this fallback is reached,
+        # so excluding those keywords here does not affect them. Reserved
+        # keywords are intentionally NOT excluded, because some grammar (e.g. the
+        # `substring(... SIMILAR ... ESCAPE ...)` special form) relies on
+        # matching such words as data-type identifiers. The excluded class is
+        # read from the `cannot_be_type_keywords` dialect set so child dialects
+        # (e.g. Greenplum) that add their own such keywords are handled too.
+        # See issue #6430.
+        lambda dialect: OneOf(
+            RegexParser(
+                r"[A-Z_][A-Z0-9_]*",
+                CodeSegment,
+                type="data_type_identifier",
+                anti_template=r"^("
+                + r"|".join(["NOT"] + sorted(dialect.sets("cannot_be_type_keywords")))
+                + r")$",
+            ),
+            Ref("SingleIdentifierGrammar", exclude=Ref("NakedIdentifierSegment")),
+        ),
+    ),
     Expression_C_Grammar=Sequence(
         Ref("WalrusOperatorSegment", optional=True),
         OneOf(
@@ -616,12 +996,27 @@ postgres_dialect.replace(
         ),
     ),
     ParameterNameSegment=RegexParser(
-        r'[A-Z_][A-Z0-9_$]*|"[^"]*"', CodeSegment, type="parameter"
-    ),
-    FunctionNameIdentifierSegment=RegexParser(
-        r"[A-Z_][A-Z0-9_$]*",
+        # Like an identifier: Unicode letters, `""` in quotes, or `U&"..."`, which
+        # goes first, as the name pattern would only match its `U`.
+        r'U&"([^"]|"")*"(\s*UESCAPE\s*\'[^\']\')?'
+        r'|[\p{L}_][\p{L}\p{N}_$]*|"([^"]|"")*"',
         CodeSegment,
-        type="function_name_identifier",
+        type="parameter",
+    ),
+    FunctionNameIdentifierSegment=OneOf(
+        RegexParser(
+            r"[A-Za-z_][A-Za-z0-9_$]*",
+            CodeSegment,
+            type="function_name_identifier",
+            casefold=str.lower,
+            ignore_case=False,
+        ),
+        # Keep the original match for non-ASCII spellings without case folding.
+        RegexParser(
+            r"[A-Z_][A-Z0-9_$]*",
+            CodeSegment,
+            type="function_name_identifier",
+        ),
     ),
     FunctionContentsExpressionGrammar=OneOf(
         Ref("ExpressionSegment"),
@@ -815,7 +1210,9 @@ postgres_dialect.replace(
         ),
         Sequence(
             OneOf("DEFAULT", Ref("EqualsSegment"), Ref("WalrusOperatorSegment")),
-            Ref("ExpressionSegment"),
+            # Aggregate options such as STYPE/MSTYPE can use array data types
+            # (e.g. numeric[]), which are not valid expressions.
+            OneOf(Ref("ExpressionSegment"), Ref("DatatypeSegment")),
             optional=True,
         ),
     ),
@@ -827,6 +1224,9 @@ postgres_dialect.replace(
     PreTableFunctionKeywordsGrammar=OneOf("LATERAL"),
     ConditionalCrossJoinKeywordsGrammar=Nothing(),
     UnconditionalCrossJoinKeywordsGrammar=Ref.keyword("CROSS"),
+    # PostgreSQL 14+ can name the join columns: `USING (id) AS j`.
+    # https://www.postgresql.org/docs/current/sql-select.html
+    JoinUsingAliasGrammar=Ref("AsAliasExpressionSegment"),
     SelectClauseTerminatorGrammar=OneOf(
         "INTO",
         Ref(
@@ -882,17 +1282,23 @@ postgres_dialect.replace(
         Ref("SemiStructuredAccessorSegment"),
     ),
     # PostgreSQL supports the non-standard "RETURNING" keyword, and therefore the
-    # INSERT/UPDATE/DELETE statements can also be used in subqueries.
+    # INSERT/UPDATE/DELETE/MERGE statements can also be used in subqueries.
     NonWithSelectableGrammar=OneOf(
         Ref("SetExpressionSegment"),
         OptionallyBracketed(Ref("SelectStatementSegment")),
+        Ref("ExplicitTableSegment"),
         Ref("NonSetSelectableGrammar"),
         # moved from NonWithNonSelectableGrammar:
         Ref("UpdateStatementSegment"),
         Ref("InsertStatementSegment"),
         Ref("DeleteStatementSegment"),
+        Ref("MergeStatementSegment"),
     ),
     NonWithNonSelectableGrammar=OneOf(),
+    # The TABLE command can be used wherever a SELECT can.
+    NonSetSelectableGrammar=ansi_dialect.get_grammar("NonSetSelectableGrammar").copy(
+        insert=[Ref("UnorderedExplicitTableSegment")],
+    ),
     # https://www.postgresql.org/docs/current/functions-datetime.html
     DateTimeLiteralGrammar=Sequence(
         OneOf("DATE", "TIME", "TIMESTAMP", "INTERVAL"),
@@ -903,6 +1309,13 @@ postgres_dialect.replace(
         ),
     ),
     BracketedSetExpressionGrammar=Bracketed(Ref("SetExpressionSegment")),
+    ReferenceDefinitionGrammar=ansi_dialect.get_grammar(
+        "ReferenceDefinitionGrammar"
+    ).copy(
+        insert=[Ref("BracketedForeignKeyColumnReferenceListGrammar", optional=True)],
+        before=Ref("BracketedColumnReferenceListGrammar", optional=True),
+        remove=[Ref("BracketedColumnReferenceListGrammar", optional=True)],
+    ),
     ReferentialActionGrammar=OneOf(
         "CASCADE",
         Sequence(
@@ -926,34 +1339,38 @@ postgres_dialect.replace(
 )
 
 
+class OperatorNameSegment(BaseSegment):
+    """The name of an operator, like `===`, or `app.===` with its schema.
+
+    The lexer only knows some operators, so it splits one it doesn't know, like
+    `===`, into several tokens. The name is that run of tokens, with no gaps
+    between them, so that layout rules keep it in one piece.
+
+    https://www.postgresql.org/docs/current/sql-createoperator.html
+    """
+
+    type = "operator_name"
+    match_grammar = Sequence(
+        Sequence(Ref("SingleIdentifierGrammar"), Ref("DotSegment"), optional=True),
+        AnyNumberOf(
+            RegexParser(r"^[+\-*/<>=~!@#%^&|`?]+$", SymbolSegment, type="operator"),
+            min_times=1,
+            allow_gaps=False,
+        ),
+    )
+
+
 class QualifiedOperatorSegment(BaseSegment):
-    """A qualified operator using OPERATOR(schema.operator) syntax.
+    """An operator in `OPERATOR()` syntax, like `OPERATOR(pg_catalog.+)`.
+
+    The schema is optional, as in PostgreSQL: `OPERATOR(+)` is valid too.
 
     https://www.postgresql.org/docs/current/sql-createoperator.html
     """
 
     type = "qualified_operator"
 
-    match_grammar = Sequence(
-        "OPERATOR",
-        Bracketed(
-            Sequence(
-                Ref("NakedIdentifierSegment"),  # schema name
-                Ref("DotSegment"),
-                # Match one or more operator symbols
-                # to support multi-character operators
-                # Similar to CreateOperatorStatementSegment
-                AnyNumberOf(
-                    RegexParser(
-                        r"[!<>=~@#%^&|`?+\-*/]+",
-                        SymbolSegment,
-                        type="operator",
-                    ),
-                    min_times=1,
-                ),
-            ),
-        ),
-    )
+    match_grammar = Sequence("OPERATOR", Bracketed(Ref("OperatorNameSegment")))
 
 
 class OverlapSegment(CompositeComparisonOperatorSegment):
@@ -1049,8 +1466,49 @@ class DateTimeTypeIdentifier(BaseSegment):
         "DATE",
         Ref("TimeWithTZGrammar"),
         Sequence(
-            OneOf("INTERVAL", "TIMETZ", "TIMESTAMPTZ"),
+            "INTERVAL",
+            OneOf(
+                Ref("IntervalFieldsGrammar"),
+                Bracketed(Ref("NumericLiteralSegment")),
+                optional=True,
+            ),
+        ),
+        Sequence(
+            OneOf("TIMETZ", "TIMESTAMPTZ"),
             Bracketed(Ref("NumericLiteralSegment"), optional=True),
+        ),
+    )
+
+
+class IntervalExpressionSegment(ansi.IntervalExpressionSegment):
+    """An interval expression segment.
+
+    As in ANSI, with the fields that can restrict an interval literal and the
+    precision that can come before it.
+    https://www.postgresql.org/docs/current/datatype-datetime.html#DATATYPE-INTERVAL-INPUT
+    """
+
+    match_grammar: Matchable = Sequence(
+        "INTERVAL",
+        OneOf(
+            # INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1.5' SECOND(3)
+            Sequence(Ref("QuotedLiteralSegment"), Ref("IntervalFieldsGrammar")),
+            # INTERVAL (3) '1.5 seconds'
+            Sequence(
+                Bracketed(Ref("NumericLiteralSegment")), Ref("QuotedLiteralSegment")
+            ),
+            # The Numeric Version
+            Sequence(
+                Ref("NumericLiteralSegment"),
+                OneOf(Ref("QuotedLiteralSegment"), Ref("DatetimeUnitSegment")),
+            ),
+            # The String version
+            Ref("QuotedLiteralSegment"),
+            # Combine version
+            Sequence(
+                Ref("QuotedLiteralSegment"),
+                OneOf(Ref("QuotedLiteralSegment"), Ref("DatetimeUnitSegment")),
+            ),
         ),
     )
 
@@ -1068,7 +1526,7 @@ class DateTimeLiteralGrammar(BaseSegment):
 class DatatypeSegment(ansi.DatatypeSegment):
     """A data type segment.
 
-    Supports timestamp with(out) time zone. Doesn't currently support intervals.
+    Supports timestamp with(out) time zone, and intervals with their fields.
     """
 
     match_grammar = Sequence(
@@ -1111,7 +1569,7 @@ class DatatypeSegment(ansi.DatatypeSegment):
                     ),
                     # numeric types [precision ["," scale])]
                     Sequence(
-                        OneOf("DECIMAL", "NUMERIC"),
+                        OneOf("DECIMAL", "DEC", "NUMERIC"),
                         Ref("BracketedArguments", optional=True),
                     ),
                     # monetary type
@@ -1128,6 +1586,12 @@ class DatatypeSegment(ansi.DatatypeSegment):
                                 Sequence("CHAR", "VARYING"),
                                 "CHARACTER",
                                 Sequence("CHARACTER", "VARYING"),
+                                "NCHAR",
+                                Sequence("NCHAR", "VARYING"),
+                                Sequence("NATIONAL", "CHARACTER"),
+                                Sequence("NATIONAL", "CHARACTER", "VARYING"),
+                                Sequence("NATIONAL", "CHAR"),
+                                Sequence("NATIONAL", "CHAR", "VARYING"),
                                 "VARCHAR",
                             ),
                             Ref("BracketedArguments", optional=True),
@@ -1180,11 +1644,7 @@ class DatatypeSegment(ansi.DatatypeSegment):
         ),
         # array types
         OneOf(
-            AnyNumberOf(
-                Bracketed(
-                    Ref("ExpressionSegment", optional=True), bracket_type="square"
-                )
-            ),
+            AnyNumberOf(Ref("ArrayTypeSuffixSegment")),
             Ref("ArrayTypeSegment"),
             Ref("SizedArrayTypeSegment"),
             optional=True,
@@ -1199,6 +1659,20 @@ class ArrayTypeSegment(ansi.ArrayTypeSegment):
     match_grammar = Ref.keyword("ARRAY")
 
 
+class ArrayTypeSuffixSegment(BaseSegment):
+    """The ``[]`` suffix that turns a scalar type into an array type.
+
+    e.g. the ``[]`` in ``int[]``. It's its own segment so that layout rule
+    LT01 keeps it touching the preceding type name rather than spacing it
+    like a standalone square bracket (see issue #5005).
+    """
+
+    type = "array_type_suffix"
+    match_grammar = Bracketed(
+        Ref("ExpressionSegment", optional=True), bracket_type="square"
+    )
+
+
 class IndexAccessMethodSegment(BaseSegment):
     """Index access method (e.g. `USING gist`)."""
 
@@ -1210,6 +1684,12 @@ class OperatorClassReferenceSegment(ansi.ObjectReferenceSegment):
     """A reference to an operator class."""
 
     type = "operator_class_reference"
+
+
+class OperatorFamilyReferenceSegment(ansi.ObjectReferenceSegment):
+    """A reference to an operator family."""
+
+    type = "operator_family_reference"
 
 
 class DefinitionParameterSegment(BaseSegment):
@@ -1310,11 +1790,12 @@ class DropAggregateStatementSegment(BaseSegment):
         Ref("IfExistsGrammar", optional=True),
         Delimited(
             Sequence(
-                Ref("ObjectReferenceSegment"),
+                Ref("FunctionNameSegment"),
                 OneOf(
                     Ref("FunctionParameterListGrammar"),
-                    # TODO: Is this too permissive?
-                    Anything(),
+                    # Other argument lists, like `(*)` or one with ORDER BY. In
+                    # brackets, so the drop behaviour after it isn't swallowed.
+                    Bracketed(Anything()),
                     Ref("StarSegment"),
                 ),
             ),
@@ -1334,7 +1815,7 @@ class CreateAggregateStatementSegment(BaseSegment):
         "CREATE",
         Ref("OrReplaceGrammar", optional=True),
         "AGGREGATE",
-        Ref("ObjectReferenceSegment"),
+        Ref("FunctionNameSegment"),
         Bracketed(
             # TODO: Is this too permissive?
             Anything(),
@@ -1353,7 +1834,7 @@ class AlterAggregateStatementSegment(BaseSegment):
     match_grammar: Matchable = Sequence(
         "ALTER",
         "AGGREGATE",
-        Ref("ObjectReferenceSegment"),
+        Ref("FunctionNameSegment"),
         Bracketed(
             OneOf(
                 Ref("FunctionParameterListGrammar"),
@@ -1370,12 +1851,7 @@ class AlterAggregateStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                    Ref("RoleReferenceSegment"),
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "SET",
@@ -1452,8 +1928,13 @@ class CreateFunctionStatementSegment(ansi.CreateFunctionStatementSegment):
                             OneOf(
                                 Ref("DatatypeSegment"),
                                 Sequence(
-                                    Ref("ColumnReferenceSegment"),
-                                    Ref("DatatypeSegment"),
+                                    # A column of RETURNS TABLE is an output
+                                    # parameter, like `OUT x int`.
+                                    Ref("ParameterNameSegment"),
+                                    OneOf(
+                                        Ref("DatatypeSegment"),
+                                        Ref("ColumnTypeReferenceSegment"),
+                                    ),
                                 ),
                             ),
                         )
@@ -1486,7 +1967,7 @@ class DropFunctionStatementSegment(BaseSegment):
         Ref("IfExistsGrammar", optional=True),
         Delimited(
             Sequence(
-                Ref("ObjectReferenceSegment"),
+                Ref("FunctionNameSegment"),
                 Ref("FunctionParameterListGrammar", optional=True),
             )
         ),
@@ -1518,12 +1999,7 @@ class AlterFunctionStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    OneOf(Ref("ParameterNameSegment"), Ref("QuotedIdentifierSegment")),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 Ref.keyword("NO", optional=True),
@@ -1545,7 +2021,7 @@ class AlterFunctionActionSegment(BaseSegment):
     type = "alter_function_action_segment"
 
     match_grammar = Sequence(
-        OneOf(
+        AnyNumberOf(
             OneOf(
                 Sequence("CALLED", "ON", "NULL", "INPUT"),
                 Sequence("RETURNS", "NULL", "ON", "NULL", "INPUT"),
@@ -1568,16 +2044,22 @@ class AlterFunctionActionSegment(BaseSegment):
                 OneOf(
                     Sequence(
                         OneOf("TO", Ref("EqualsSegment")),
+                        # The same values as in `SET`.
                         OneOf(
-                            Ref("LiteralGrammar"),
-                            Ref("NakedIdentifierSegment"),
                             "DEFAULT",
+                            Delimited(
+                                Ref("LiteralGrammar"),
+                                Ref("NakedIdentifierSegment"),
+                                Ref("QuotedIdentifierSegment"),
+                                Ref("OnKeywordAsIdentifierSegment"),
+                            ),
                         ),
                     ),
                     Sequence("FROM", "CURRENT"),
                 ),
             ),
             Sequence("RESET", OneOf("ALL", Ref("ParameterNameSegment"))),
+            min_times=1,
         ),
         Ref.keyword("RESTRICT", optional=True),
     )
@@ -1592,7 +2074,7 @@ class AlterProcedureActionSegment(BaseSegment):
     type = "alter_procedure_action_segment"
 
     match_grammar = Sequence(
-        OneOf(
+        AnyNumberOf(
             Sequence(
                 Ref.keyword("EXTERNAL", optional=True),
                 "SECURITY",
@@ -1604,16 +2086,22 @@ class AlterProcedureActionSegment(BaseSegment):
                 OneOf(
                     Sequence(
                         OneOf("TO", Ref("EqualsSegment")),
+                        # The same values as in `SET`.
                         OneOf(
-                            Ref("LiteralGrammar"),
-                            Ref("NakedIdentifierSegment"),
                             "DEFAULT",
+                            Delimited(
+                                Ref("LiteralGrammar"),
+                                Ref("NakedIdentifierSegment"),
+                                Ref("QuotedIdentifierSegment"),
+                                Ref("OnKeywordAsIdentifierSegment"),
+                            ),
                         ),
                     ),
                     Sequence("FROM", "CURRENT"),
                 ),
             ),
             Sequence("RESET", OneOf("ALL", Ref("ParameterNameSegment"))),
+            min_times=1,
         ),
         Ref.keyword("RESTRICT", optional=True),
     )
@@ -1641,30 +2129,9 @@ class AlterProcedureStatementSegment(BaseSegment):
             Sequence("RENAME", "TO", Ref("FunctionNameSegment")),
             Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
             Sequence(
-                "SET",
-                Ref("ParameterNameSegment"),
-                OneOf(
-                    Sequence(
-                        OneOf("TO", Ref("EqualsSegment")),
-                        Delimited(
-                            OneOf(
-                                Ref("ParameterNameSegment"),
-                                Ref("LiteralGrammar"),
-                            ),
-                        ),
-                    ),
-                    Sequence("FROM", "CURRENT"),
-                ),
-            ),
-            Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    OneOf(Ref("ParameterNameSegment"), Ref("QuotedIdentifierSegment")),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 Ref.keyword("NO", optional=True),
@@ -1678,7 +2145,10 @@ class AlterProcedureStatementSegment(BaseSegment):
 
 
 class OffsetClauseSegment(ansi.OffsetClauseSegment):
-    """A `OFFSET` clause like in `SELECT`."""
+    """A `OFFSET` clause like in `SELECT`.
+
+    https://www.postgresql.org/docs/current/sql-select.html#SQL-LIMIT
+    """
 
     type = "offset_clause"
     match_grammar: Matchable = Sequence(
@@ -1689,6 +2159,47 @@ class OffsetClauseSegment(ansi.OffsetClauseSegment):
             Ref("NumericLiteralSegment"),
             # An arbitrary expression
             Ref("ExpressionSegment"),
+        ),
+        OneOf("ROW", "ROWS", optional=True),
+        Dedent,
+    )
+
+
+class LimitClauseSegment(ansi.LimitClauseSegment):
+    """A `LIMIT` clause like in `SELECT`.
+
+    The `OFFSET` part takes an optional `ROW` or `ROWS`.
+    https://www.postgresql.org/docs/current/sql-select.html#SQL-LIMIT
+    """
+
+    match_grammar: Matchable = Sequence(
+        "LIMIT",
+        Indent,
+        OptionallyBracketed(
+            OneOf(
+                # Allow a number by itself OR
+                Ref("NumericLiteralSegment"),
+                # An arbitrary expression
+                Ref("ExpressionSegment"),
+                "ALL",
+            )
+        ),
+        OneOf(
+            Sequence(
+                "OFFSET",
+                OneOf(
+                    # Allow a number by itself OR
+                    Ref("NumericLiteralSegment"),
+                    # An arbitrary expression
+                    Ref("ExpressionSegment"),
+                ),
+                OneOf("ROW", "ROWS", optional=True),
+            ),
+            Sequence(
+                Ref("CommaSegment"),
+                Ref("NumericLiteralSegment"),
+            ),
+            optional=True,
         ),
         Dedent,
     )
@@ -1780,6 +2291,61 @@ class DropProcedureStatementSegment(BaseSegment):
     )
 
 
+class AlterRoutineStatementSegment(BaseSegment):
+    """An `ALTER ROUTINE` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterroutine.html
+    """
+
+    type = "alter_routine_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "ROUTINE",
+        Ref("FunctionNameSegment"),
+        Ref("FunctionParameterListGrammar", optional=True),
+        OneOf(
+            # PostgreSQL takes the actions of `ALTER FUNCTION` here, and rejects
+            # the ones a procedure doesn't have when the routine is a procedure.
+            Ref("AlterFunctionActionSegment"),
+            Sequence("RENAME", "TO", Ref("FunctionNameSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+            Sequence(
+                Ref.keyword("NO", optional=True),
+                "DEPENDS",
+                "ON",
+                "EXTENSION",
+                Ref("ExtensionReferenceSegment"),
+            ),
+        ),
+    )
+
+
+class DropRoutineStatementSegment(BaseSegment):
+    """A `DROP ROUTINE` statement.
+
+    https://www.postgresql.org/docs/current/sql-droproutine.html
+    """
+
+    type = "drop_routine_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "ROUTINE",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(
+            Sequence(
+                Ref("FunctionNameSegment"),
+                Ref("FunctionParameterListGrammar", optional=True),
+            ),
+        ),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
 class WellKnownTextGeometrySegment(BaseSegment):
     """A Data Type Segment to identify Well Known Text Geometric Data Types.
 
@@ -1841,6 +2407,160 @@ class SemiStructuredAccessorSegment(BaseSegment):
             allow_gaps=True,
         ),
         allow_gaps=True,
+    )
+
+
+class JsonTableColumnDefinitionSegment(BaseSegment):
+    """A column definition in a JSON_TABLE COLUMNS clause.
+
+    Column names describe the shape of the table produced by JSON_TABLE; they
+    are not references to columns of an outer table, so they are modelled as
+    identifiers rather than column references.
+
+    https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-TABLE
+    """
+
+    type = "json_table_column_definition"
+
+    _path_clause = Sequence("PATH", Ref("QuotedLiteralSegment"), optional=True)
+
+    match_grammar: Matchable = OneOf(
+        # name FOR ORDINALITY
+        Sequence(
+            Ref("SingleIdentifierGrammar"),
+            "FOR",
+            "ORDINALITY",
+        ),
+        # name type [FORMAT JSON] [PATH path] [wrapper] [quotes]
+        #     [behaviour ON EMPTY] [behaviour ON ERROR]
+        Sequence(
+            Ref("SingleIdentifierGrammar"),
+            Ref("DatatypeSegment"),
+            Ref("JsonFormatClauseGrammar", optional=True),
+            _path_clause,
+            Ref("JsonWrapperClauseGrammar", optional=True),
+            Ref("JsonQuotesClauseGrammar", optional=True),
+            Sequence(Ref("JsonBehaviourGrammar"), "ON", "EMPTY", optional=True),
+            Sequence(Ref("JsonBehaviourGrammar"), "ON", "ERROR", optional=True),
+        ),
+        # name type EXISTS [PATH path] [behaviour ON ERROR]
+        Sequence(
+            Ref("SingleIdentifierGrammar"),
+            Ref("DatatypeSegment"),
+            "EXISTS",
+            _path_clause,
+            Sequence(Ref("JsonBehaviourGrammar"), "ON", "ERROR", optional=True),
+        ),
+        # NESTED [PATH] path [AS name] COLUMNS (...)
+        Sequence(
+            "NESTED",
+            Ref.keyword("PATH", optional=True),
+            Ref("QuotedLiteralSegment"),
+            Sequence("AS", Ref("SingleIdentifierGrammar"), optional=True),
+            Ref("JsonTableColumnsClauseSegment"),
+        ),
+    )
+
+
+class JsonTableColumnsClauseSegment(BaseSegment):
+    """The COLUMNS clause in a JSON_TABLE function.
+
+    https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-TABLE
+    """
+
+    type = "json_table_columns_clause"
+    match_grammar: Matchable = Sequence(
+        "COLUMNS",
+        Bracketed(
+            Delimited(
+                Ref("JsonTableColumnDefinitionSegment"),
+            ),
+        ),
+    )
+
+
+class JsonTableFunctionContentsSegment(BaseSegment):
+    """JSON_TABLE function contents.
+
+    https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-TABLE
+    """
+
+    type = "function_contents"
+    match_grammar: Matchable = Bracketed(
+        Ref("JsonValueExpressionGrammar"),
+        Ref("CommaSegment"),
+        Ref("QuotedLiteralSegment"),
+        Sequence("AS", Ref("SingleIdentifierGrammar"), optional=True),
+        Ref("JsonPassingClauseGrammar", optional=True),
+        Ref("JsonTableColumnsClauseSegment"),
+        Sequence(Ref("JsonBehaviourGrammar"), "ON", "ERROR", optional=True),
+    )
+
+
+class JsonTableFunctionNameSegment(BaseSegment):
+    """JSON_TABLE function name segment.
+
+    Need to specify as type function_name so that linting rules identify it properly.
+    """
+
+    type = "function_name"
+    match_grammar: Matchable = StringParser(
+        "JSON_TABLE", WordSegment, type="function_name_identifier"
+    )
+
+
+class JsonQueryFunctionContentsSegment(BaseSegment):
+    """JSON_EXISTS, JSON_QUERY and JSON_VALUE function contents.
+
+    The three functions share one permissive grammar; PostgreSQL rejects
+    clauses that don't apply to a given function at analysis time.
+
+    https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-QUERYING
+    """
+
+    type = "function_contents"
+    match_grammar: Matchable = Bracketed(
+        Ref("JsonValueExpressionGrammar"),
+        Ref("CommaSegment"),
+        Ref("ExpressionSegment"),
+        Ref("JsonPassingClauseGrammar", optional=True),
+        Ref("JsonReturningClauseGrammar", optional=True),
+        Ref("JsonWrapperClauseGrammar", optional=True),
+        Ref("JsonQuotesClauseGrammar", optional=True),
+        Sequence(Ref("JsonBehaviourGrammar"), "ON", "EMPTY", optional=True),
+        Sequence(Ref("JsonBehaviourGrammar"), "ON", "ERROR", optional=True),
+    )
+
+
+class JsonQueryFunctionNameSegment(BaseSegment):
+    """JSON_EXISTS, JSON_QUERY and JSON_VALUE function name segment.
+
+    Need to specify as type function_name so that linting rules identify it properly.
+    """
+
+    type = "function_name"
+    match_grammar: Matchable = OneOf(
+        StringParser("JSON_EXISTS", WordSegment, type="function_name_identifier"),
+        StringParser("JSON_QUERY", WordSegment, type="function_name_identifier"),
+        StringParser("JSON_VALUE", WordSegment, type="function_name_identifier"),
+    )
+
+
+class FunctionSegment(ansi.FunctionSegment):
+    """A scalar or aggregate function, with SQL/JSON query function support."""
+
+    match_grammar = ansi.FunctionSegment.match_grammar.copy(
+        insert=[
+            Sequence(
+                Ref("JsonTableFunctionNameSegment"),
+                Ref("JsonTableFunctionContentsSegment"),
+            ),
+            Sequence(
+                Ref("JsonQueryFunctionNameSegment"),
+                Ref("JsonQueryFunctionContentsSegment"),
+            ),
+        ],
+        at=0,
     )
 
 
@@ -1953,7 +2673,9 @@ class IntoClauseSegment(BaseSegment):
         "INTO",
         OneOf("TEMPORARY", "TEMP", "UNLOGGED", optional=True),
         Ref.keyword("TABLE", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
+        Dedent,
     )
 
 
@@ -1976,9 +2698,11 @@ class ForClauseSegment(BaseSegment):
         ),
         Sequence(
             "OF",
+            Indent,
             Delimited(
                 Ref("TableReferenceSegment"),
             ),
+            Dedent,
             optional=True,
         ),
         OneOf(
@@ -2052,7 +2776,10 @@ class SelectClauseSegment(ansi.SelectClauseSegment):
         Dedent,
         terminators=[
             "INTO",
-            "FROM",
+            Ref(
+                "FromKeywordSegment",
+                exclude=is_distinct_from_lookbehind,
+            ),
             "WHERE",
             Sequence("ORDER", "BY"),
             Sequence("ON", "CONFLICT"),
@@ -2099,12 +2826,17 @@ class WithinGroupClauseSegment(BaseSegment):
 
 
 class GroupByClauseSegment(BaseSegment):
-    """A `GROUP BY` clause like in `SELECT`."""
+    """A `GROUP BY` clause like in `SELECT`.
+
+    https://www.postgresql.org/docs/current/sql-select.html#SQL-GROUPBY
+    """
 
     type = "groupby_clause"
     match_grammar = Sequence(
         "GROUP",
         "BY",
+        # Set quantifier for grouping sets, e.g. `GROUP BY DISTINCT ROLLUP (a, b)`
+        OneOf("ALL", "DISTINCT", optional=True),
         Indent,
         Delimited(
             OneOf(
@@ -2190,11 +2922,11 @@ class CreateRoleStatementSegment(ansi.CreateRoleStatementSegment):
                     OneOf(Ref("QuotedLiteralSegment"), "NULL"),
                 ),
                 Sequence("VALID", "UNTIL", Ref("QuotedLiteralSegment")),
-                Sequence("IN", "ROLE", Ref("RoleReferenceSegment")),
-                Sequence("IN", "GROUP", Ref("RoleReferenceSegment")),
-                Sequence("ROLE", Ref("RoleReferenceSegment")),
-                Sequence("ADMIN", Ref("RoleReferenceSegment")),
-                Sequence("USER", Ref("RoleReferenceSegment")),
+                Sequence("IN", "ROLE", Delimited(Ref("RoleReferenceSegment"))),
+                Sequence("IN", "GROUP", Delimited(Ref("RoleReferenceSegment"))),
+                Sequence("ROLE", Delimited(Ref("RoleReferenceSegment"))),
+                Sequence("ADMIN", Delimited(Ref("RoleReferenceSegment"))),
+                Sequence("USER", Delimited(Ref("RoleReferenceSegment"))),
                 Sequence("SYSID", Ref("NumericLiteralSegment")),
             ),
             optional=True,
@@ -2217,12 +2949,7 @@ class AlterRoleStatementSegment(BaseSegment):
         OneOf(
             # role_specification
             Sequence(
-                OneOf(
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                    Ref("RoleReferenceSegment"),
-                ),
+                Ref("RoleSpecificationGrammar"),
                 Ref.keyword("WITH", optional=True),
                 AnySetOf(
                     OneOf("SUPERUSER", "NOSUPERUSER"),
@@ -2248,13 +2975,7 @@ class AlterRoleStatementSegment(BaseSegment):
             ),
             # role_specification | all
             Sequence(
-                OneOf(
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                    "ALL",
-                    Ref("RoleReferenceSegment"),
-                ),
+                OneOf("ALL", Ref("RoleSpecificationGrammar")),
                 Sequence(
                     "IN",
                     "DATABASE",
@@ -2288,6 +3009,61 @@ class AlterRoleStatementSegment(BaseSegment):
                 ),
             ),
         ),
+    )
+
+
+class AlterGroupStatementSegment(BaseSegment):
+    """An `ALTER GROUP` statement.
+
+    https://www.postgresql.org/docs/current/sql-altergroup.html
+    """
+
+    # As in Redshift, which has its own version.
+    type = "alter_group"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "GROUP",
+        Ref("RoleSpecificationGrammar"),
+        OneOf(
+            Sequence(
+                OneOf("ADD", "DROP"),
+                "USER",
+                Delimited(Ref("RoleReferenceSegment")),
+            ),
+            Sequence("RENAME", "TO", Ref("RoleReferenceSegment")),
+        ),
+    )
+
+
+class DropRoleStatementSegment(ansi.DropRoleStatementSegment):
+    """A `DROP ROLE` or `DROP GROUP` statement.
+
+    `DROP GROUP` is an alias for `DROP ROLE`.
+
+    https://www.postgresql.org/docs/current/sql-droprole.html
+    https://www.postgresql.org/docs/current/sql-dropgroup.html
+    """
+
+    match_grammar = Sequence(
+        "DROP",
+        OneOf("ROLE", "GROUP"),
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("SingleIdentifierGrammar")),
+    )
+
+
+class DropUserStatementSegment(ansi.DropUserStatementSegment):
+    """A `DROP USER` statement, an alias for `DROP ROLE`.
+
+    https://www.postgresql.org/docs/current/sql-dropuser.html
+    """
+
+    match_grammar = Sequence(
+        "DROP",
+        "USER",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("RoleReferenceSegment")),
     )
 
 
@@ -2325,13 +3101,16 @@ class ExplainOptionSegment(BaseSegment):
     VERBOSE [ boolean ]
     COSTS [ boolean ]
     SETTINGS [ boolean ]
+    GENERIC_PLAN [ boolean ]
     BUFFERS [ boolean ]
+    SERIALIZE [ { NONE | TEXT | BINARY } ]
     WAL [ boolean ]
     TIMING [ boolean ]
     SUMMARY [ boolean ]
+    MEMORY [ boolean ]
     FORMAT { TEXT | XML | JSON | YAML }
 
-    https://www.postgresql.org/docs/14/sql-explain.html
+    https://www.postgresql.org/docs/17/sql-explain.html
     """
 
     type = "explain_option"
@@ -2344,12 +3123,18 @@ class ExplainOptionSegment(BaseSegment):
                 "VERBOSE",
                 "COSTS",
                 "SETTINGS",
+                "GENERIC_PLAN",
                 "BUFFERS",
                 "WAL",
                 "TIMING",
                 "SUMMARY",
+                "MEMORY",
             ),
-            Ref("BooleanLiteralGrammar", optional=True),
+            Ref("OptionBooleanGrammar", optional=True),
+        ),
+        Sequence(
+            "SERIALIZE",
+            OneOf("NONE", "TEXT", "BINARY", optional=True),
         ),
         Sequence(
             "FORMAT",
@@ -2691,7 +3476,6 @@ class CreateTableAsStatementSegment(BaseSegment):
         "AS",
         OneOf(
             OptionallyBracketed(Ref("SelectableGrammar")),
-            OptionallyBracketed(Sequence("TABLE", Ref("TableReferenceSegment"))),
             Ref("ValuesClauseSegment"),
             OptionallyBracketed(Sequence("EXECUTE", Ref("FunctionSegment"))),
         ),
@@ -2734,6 +3518,7 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
             ),
             Sequence(
                 Ref("IfExistsGrammar", optional=True),
+                Ref.keyword("ONLY", optional=True),
                 Ref("TableReferenceSegment"),
                 OneOf(
                     Sequence("RENAME", "TO", Ref("TableReferenceSegment")),
@@ -2741,7 +3526,7 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
                     Sequence(
                         "ATTACH",
                         "PARTITION",
-                        Ref("ParameterNameSegment"),
+                        Ref("TableReferenceSegment"),
                         OneOf(
                             Sequence("FOR", "VALUES", Ref("PartitionBoundSpecSegment")),
                             "DEFAULT",
@@ -2750,7 +3535,7 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
                     Sequence(
                         "DETACH",
                         "PARTITION",
-                        Ref("ParameterNameSegment"),
+                        Ref("TableReferenceSegment"),
                         Ref.keyword("CONCURRENTLY", optional=True),
                         Ref.keyword("FINALIZE", optional=True),
                     ),
@@ -2831,6 +3616,12 @@ class AlterTableActionSegment(BaseSegment):
                 Sequence(OneOf("SET", "DROP", optional=True), "NOT", "NULL"),
                 Sequence("DROP", "EXPRESSION", Ref("IfExistsGrammar", optional=True)),
                 Sequence(
+                    "SET",
+                    "EXPRESSION",
+                    "AS",
+                    Bracketed(Ref("ExpressionSegment")),
+                ),
+                Sequence(
                     "ADD",
                     "GENERATED",
                     OneOf("ALWAYS", Sequence("BY", "DEFAULT")),
@@ -2858,14 +3649,12 @@ class AlterTableActionSegment(BaseSegment):
                     "IDENTITY",
                     Ref("IfExistsGrammar", optional=True),
                 ),
-                Sequence("SET", "STATISTICS", Ref("NumericLiteralSegment")),
+                Sequence("SET", "STATISTICS", Ref("StatisticsTargetGrammar")),
                 Sequence("SET", Ref("RelationOptionsSegment")),
                 # Documentation says you can only provide keys in RESET options, but the
                 # actual grammar lets you pass in values too.
                 Sequence("RESET", Ref("RelationOptionsSegment")),
-                Sequence(
-                    "SET", "STORAGE", OneOf("PLAIN", "EXTERNAL", "EXTENDED", "MAIN")
-                ),
+                Sequence("SET", "STORAGE", Ref("ColumnStorageModeGrammar")),
                 Sequence("SET", "COMPRESSION", Ref("ParameterNameSegment")),
             ),
         ),
@@ -2881,6 +3670,10 @@ class AlterTableActionSegment(BaseSegment):
                 Sequence("INITIALLY", "IMMEDIATE"),
                 optional=True,
             ),
+            # [ ENFORCED | NOT ENFORCED ] (PostgreSQL 18)
+            OneOf("ENFORCED", Sequence("NOT", "ENFORCED"), optional=True),
+            # [ INHERIT | NO INHERIT ] (PostgreSQL 18)
+            OneOf("INHERIT", Sequence("NO", "INHERIT"), optional=True),
         ),
         Sequence("VALIDATE", "CONSTRAINT", Ref("ParameterNameSegment")),
         Sequence(
@@ -2903,7 +3696,7 @@ class AlterTableActionSegment(BaseSegment):
                 "ENABLE",
                 "DISABLE",
                 Sequence("ENABLE", "REPLICA"),
-                Sequence("ENABLE", "RULE"),
+                Sequence("ENABLE", "ALWAYS"),
             ),
             "RULE",
             Ref("ParameterNameSegment"),
@@ -2917,6 +3710,15 @@ class AlterTableActionSegment(BaseSegment):
         Sequence("CLUSTER", "ON", Ref("ParameterNameSegment")),
         Sequence("SET", "WITHOUT", OneOf("CLUSTER", "OIDS")),
         Sequence("SET", "TABLESPACE", Ref("TablespaceReferenceSegment")),
+        # `SET ACCESS METHOD` was added in PostgreSQL 15, and accepting
+        # `DEFAULT` (meaning `default_table_access_method`) in PostgreSQL 17.
+        # https://www.postgresql.org/docs/current/sql-altertable.html
+        Sequence(
+            "SET",
+            "ACCESS",
+            "METHOD",
+            OneOf(Ref("ParameterNameSegment"), "DEFAULT"),
+        ),
         Sequence("SET", OneOf("LOGGED", "UNLOGGED")),
         Sequence("SET", Ref("RelationOptionsSegment")),
         # Documentation says you can only provide keys in RESET options, but the
@@ -2930,12 +3732,7 @@ class AlterTableActionSegment(BaseSegment):
         Sequence(
             "OWNER",
             "TO",
-            OneOf(
-                Ref("ParameterNameSegment"),
-                "CURRENT_ROLE",
-                "CURRENT_USER",
-                "SESSION_USER",
-            ),
+            Ref("RoleSpecificationGrammar"),
         ),
         Sequence(
             "REPLICA",
@@ -3068,7 +3865,7 @@ class AlterExtensionStatementSegment(BaseSegment):
                     ),
                     Sequence(
                         "AGGREGATE",
-                        Ref("ObjectReferenceSegment"),
+                        Ref("FunctionNameSegment"),
                         Bracketed(
                             Sequence(
                                 # TODO: Is this too permissive?
@@ -3104,16 +3901,7 @@ class AlterExtensionStatementSegment(BaseSegment):
                     Sequence(
                         "OPERATOR",
                         OneOf(
-                            Sequence(
-                                Ref("ObjectReferenceSegment"),
-                                Bracketed(
-                                    Delimited(
-                                        Ref("DatatypeSegment"),
-                                        Ref("CommaSegment"),
-                                        Ref("DatatypeSegment"),
-                                    ),
-                                ),
-                            ),
+                            Ref("OperatorSignatureGrammar"),
                             Sequence(
                                 OneOf("CLASS", "FAMILY"),
                                 Ref("ObjectReferenceSegment"),
@@ -3132,7 +3920,7 @@ class AlterExtensionStatementSegment(BaseSegment):
 class CreateForeignDataWrapperStatementSegment(BaseSegment):
     """A CREATE FOREIGN DATA WRAPPER Statement.
 
-    Docs: https://fdw.dev/catalog/
+    https://www.postgresql.org/docs/current/sql-createforeigndatawrapper.html
     """
 
     type = "create_foreign_data_wrapper"
@@ -3141,13 +3929,54 @@ class CreateForeignDataWrapperStatementSegment(BaseSegment):
         Ref("ForeignDataWrapperGrammar"),
         Ref("SingleIdentifierGrammar"),
         Indent,
-        "HANDLER",
-        Ref("SingleIdentifierGrammar"),
+        AnyNumberOf(Ref("ForeignDataWrapperFunctionGrammar")),
+        Ref("OptionsGrammar", optional=True),
         Dedent,
-        Indent,
-        "VALIDATOR",
+    )
+
+
+class AlterForeignDataWrapperStatementSegment(BaseSegment):
+    """An ALTER FOREIGN DATA WRAPPER Statement.
+
+    https://www.postgresql.org/docs/current/sql-alterforeigndatawrapper.html
+    """
+
+    type = "alter_foreign_data_wrapper_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        Ref("ForeignDataWrapperGrammar"),
         Ref("SingleIdentifierGrammar"),
-        Dedent,
+        OneOf(
+            Sequence(
+                Indent,
+                AnyNumberOf(Ref("ForeignDataWrapperFunctionGrammar"), min_times=1),
+                Ref("AlterOptionsGrammar", optional=True),
+                Dedent,
+            ),
+            Sequence(Indent, Ref("AlterOptionsGrammar"), Dedent),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("RENAME", "TO", Ref("SingleIdentifierGrammar")),
+        ),
+    )
+
+
+class DropForeignDataWrapperStatementSegment(BaseSegment):
+    """A DROP FOREIGN DATA WRAPPER Statement.
+
+    https://www.postgresql.org/docs/current/sql-dropforeigndatawrapper.html
+    """
+
+    type = "drop_foreign_data_wrapper_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        Ref("ForeignDataWrapperGrammar"),
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("SingleIdentifierGrammar")),
+        Ref("CascadeRestrictGrammar", optional=True),
     )
 
 
@@ -3255,13 +4084,7 @@ class AlterPublicationStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                    # must come last; CURRENT_USER isn't reserved:
-                    Ref("RoleReferenceSegment"),
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
         ),
     )
@@ -3305,7 +4128,6 @@ class CreateMaterializedViewStatementSegment(BaseSegment):
         "AS",
         OneOf(
             OptionallyBracketed(Ref("SelectableGrammar")),
-            OptionallyBracketed(Sequence("TABLE", Ref("TableReferenceSegment"))),
             Ref("ValuesClauseSegment"),
             OptionallyBracketed(Sequence("EXECUTE", Ref("FunctionSegment"))),
         ),
@@ -3384,7 +4206,7 @@ class AlterMaterializedViewActionSegment(BaseSegment):
             Ref.keyword("COLUMN", optional=True),
             Ref("ColumnReferenceSegment"),
             OneOf(
-                Sequence("SET", "STATISTICS", Ref("NumericLiteralSegment")),
+                Sequence("SET", "STATISTICS", Ref("StatisticsTargetGrammar")),
                 Sequence(
                     "SET",
                     Bracketed(
@@ -3401,14 +4223,20 @@ class AlterMaterializedViewActionSegment(BaseSegment):
                     "RESET",
                     Bracketed(Delimited(Ref("QualifiedParameterNameGrammar"))),
                 ),
-                Sequence(
-                    "SET", "STORAGE", OneOf("PLAIN", "EXTERNAL", "EXTENDED", "MAIN")
-                ),
+                Sequence("SET", "STORAGE", Ref("ColumnStorageModeGrammar")),
                 Sequence("SET", "COMPRESSION", Ref("ParameterNameSegment")),
             ),
         ),
         Sequence("CLUSTER", "ON", Ref("ParameterNameSegment")),
         Sequence("SET", "WITHOUT", "CLUSTER"),
+        # `SET ACCESS METHOD` was added in PostgreSQL 15.
+        # https://www.postgresql.org/docs/current/sql-altermaterializedview.html
+        Sequence(
+            "SET",
+            "ACCESS",
+            "METHOD",
+            OneOf(Ref("ParameterNameSegment"), "DEFAULT"),
+        ),
         Sequence(
             "SET",
             Bracketed(
@@ -3429,12 +4257,7 @@ class AlterMaterializedViewActionSegment(BaseSegment):
         Sequence(
             "OWNER",
             "TO",
-            OneOf(
-                Ref("ObjectReferenceSegment"),
-                "CURRENT_ROLE",
-                "CURRENT_USER",
-                "SESSION_USER",
-            ),
+            Ref("RoleSpecificationGrammar"),
         ),
     )
 
@@ -3506,15 +4329,7 @@ class AlterPolicyStatementSegment(BaseSegment):
             AnySetOf(
                 Sequence(
                     "TO",
-                    Delimited(
-                        OneOf(
-                            Ref("RoleReferenceSegment"),
-                            "PUBLIC",
-                            "CURRENT_ROLE",
-                            "CURRENT_USER",
-                            "SESSION_USER",
-                        )
-                    ),
+                    Delimited("PUBLIC", Ref("RoleSpecificationGrammar")),
                 ),
                 Sequence("USING", Bracketed(Ref("ExpressionSegment"))),
                 Sequence(
@@ -3589,12 +4404,7 @@ class AlterViewStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    Ref("ObjectReferenceSegment"),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "RENAME",
@@ -3647,7 +4457,7 @@ class DropViewStatementSegment(ansi.DropViewStatementSegment):
 class CreateDatabaseStatementSegment(ansi.CreateDatabaseStatementSegment):
     """A `CREATE DATABASE` statement.
 
-    As specified in https://www.postgresql.org/docs/14/sql-createdatabase.html
+    As specified in https://www.postgresql.org/docs/current/sql-createdatabase.html
     """
 
     match_grammar = Sequence(
@@ -3669,7 +4479,65 @@ class CreateDatabaseStatementSegment(ansi.CreateDatabaseStatementSegment):
             Sequence(
                 "ENCODING",
                 Ref("EqualsSegment", optional=True),
-                OneOf(Ref("QuotedLiteralSegment"), "DEFAULT"),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("SingleIdentifierGrammar"),
+                    Ref("NumericLiteralSegment"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "STRATEGY",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("SingleIdentifierGrammar"),
+                    Ref("QuotedLiteralSegment"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "LOCALE_PROVIDER",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("SingleIdentifierGrammar"),
+                    Ref("QuotedLiteralSegment"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "ICU_LOCALE",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("SingleIdentifierGrammar"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "ICU_RULES",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "BUILTIN_LOCALE",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("SingleIdentifierGrammar"),
+                    "DEFAULT",
+                ),
+            ),
+            Sequence(
+                "COLLATION_VERSION",
+                Ref("EqualsSegment", optional=True),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("SingleIdentifierGrammar"),
+                    "DEFAULT",
+                ),
             ),
             OneOf(
                 # LOCALE This is a shortcut for setting LC_COLLATE and LC_CTYPE at once.
@@ -3677,18 +4545,30 @@ class CreateDatabaseStatementSegment(ansi.CreateDatabaseStatementSegment):
                 Sequence(
                     "LOCALE",
                     Ref("EqualsSegment", optional=True),
-                    Ref("QuotedLiteralSegment"),
+                    OneOf(
+                        Ref("QuotedLiteralSegment"),
+                        Ref("SingleIdentifierGrammar"),
+                        "DEFAULT",
+                    ),
                 ),
                 AnyNumberOf(
                     Sequence(
                         "LC_COLLATE",
                         Ref("EqualsSegment", optional=True),
-                        Ref("QuotedLiteralSegment"),
+                        OneOf(
+                            Ref("QuotedLiteralSegment"),
+                            Ref("SingleIdentifierGrammar"),
+                            "DEFAULT",
+                        ),
                     ),
                     Sequence(
                         "LC_CTYPE",
                         Ref("EqualsSegment", optional=True),
-                        Ref("QuotedLiteralSegment"),
+                        OneOf(
+                            Ref("QuotedLiteralSegment"),
+                            Ref("SingleIdentifierGrammar"),
+                            "DEFAULT",
+                        ),
                     ),
                 ),
             ),
@@ -3700,7 +4580,7 @@ class CreateDatabaseStatementSegment(ansi.CreateDatabaseStatementSegment):
             Sequence(
                 "ALLOW_CONNECTIONS",
                 Ref("EqualsSegment", optional=True),
-                Ref("BooleanLiteralGrammar"),
+                Ref("OptionBooleanGrammar"),
             ),
             Sequence(
                 "CONNECTION",
@@ -3711,7 +4591,12 @@ class CreateDatabaseStatementSegment(ansi.CreateDatabaseStatementSegment):
             Sequence(
                 "IS_TEMPLATE",
                 Ref("EqualsSegment", optional=True),
-                Ref("BooleanLiteralGrammar"),
+                Ref("OptionBooleanGrammar"),
+            ),
+            Sequence(
+                "OID",
+                Ref("EqualsSegment", optional=True),
+                Ref("NumericLiteralSegment"),
             ),
         ),
     )
@@ -3733,13 +4618,13 @@ class AlterDatabaseStatementSegment(BaseSegment):
             Sequence(
                 Ref.keyword("WITH", optional=True),
                 AnyNumberOf(
-                    Sequence("ALLOW_CONNECTIONS", Ref("BooleanLiteralGrammar")),
+                    Sequence("ALLOW_CONNECTIONS", Ref("OptionBooleanGrammar")),
                     Sequence(
                         "CONNECTION",
                         "LIMIT",
                         Ref("NumericLiteralSegment"),
                     ),
-                    Sequence("IS_TEMPLATE", Ref("BooleanLiteralGrammar")),
+                    Sequence("IS_TEMPLATE", Ref("OptionBooleanGrammar")),
                     min_times=1,
                 ),
             ),
@@ -3747,12 +4632,7 @@ class AlterDatabaseStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    Ref("ObjectReferenceSegment"),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence("SET", "TABLESPACE", Ref("TablespaceReferenceSegment")),
             Sequence(
@@ -3763,9 +4643,13 @@ class AlterDatabaseStatementSegment(BaseSegment):
                         OneOf("TO", Ref("EqualsSegment")),
                         OneOf(
                             "DEFAULT",
-                            Ref("LiteralGrammar"),
-                            Ref("NakedIdentifierSegment"),
-                            Ref("QuotedIdentifierSegment"),
+                            Delimited(
+                                Ref("LiteralGrammar"),
+                                Ref("NakedIdentifierSegment"),
+                                # https://github.com/postgres/postgres/blob/4380c2509d51febad34e1fac0cfaeb98aaa716c5/src/backend/parser/gram.y#L1810-L1815
+                                Ref("OnKeywordAsIdentifierSegment"),
+                                Ref("QuotedIdentifierSegment"),
+                            ),
                         ),
                     ),
                     Sequence("FROM", "CURRENT"),
@@ -3903,7 +4787,7 @@ class DropSubscriptionStatementSegment(BaseSegment):
 class VacuumStatementSegment(BaseSegment):
     """A `VACUUM` statement.
 
-    https://www.postgresql.org/docs/15/sql-vacuum.html
+    https://www.postgresql.org/docs/18/sql-vacuum.html
     https://github.com/postgres/postgres/blob/4380c2509d51febad34e1fac0cfaeb98aaa716c5/src/backend/parser/gram.y#L11658
     """
 
@@ -3929,9 +4813,13 @@ class VacuumStatementSegment(BaseSegment):
                             "DISABLE_PAGE_SKIPPING",
                             "SKIP_LOCKED",
                             "INDEX_CLEANUP",
+                            "PROCESS_MAIN",
                             "PROCESS_TOAST",
                             "TRUNCATE",
                             "PARALLEL",
+                            "SKIP_DATABASE_STATS",
+                            "ONLY_DATABASE_STATS",
+                            "BUFFER_USAGE_LIMIT",
                         ),
                         OneOf(
                             Ref("LiteralGrammar"),
@@ -3947,7 +4835,10 @@ class VacuumStatementSegment(BaseSegment):
         ),
         Delimited(
             Sequence(
+                # ONLY and * are PostgreSQL 18+.
+                Ref.keyword("ONLY", optional=True),
                 Ref("TableReferenceSegment"),
+                Ref("StarSegment", optional=True),
                 Ref("BracketedColumnReferenceListGrammar", optional=True),
             ),
             optional=True,
@@ -3994,7 +4885,9 @@ class ColumnConstraintSegment(ansi.ColumnConstraintSegment):
             optional=True,
         ),
         OneOf(
-            Sequence(Ref.keyword("NOT", optional=True), "NULL"),  # NOT NULL or NULL
+            # NOT NULL [ NO INHERIT ] (NO INHERIT added in PostgreSQL 18) | NULL
+            Sequence("NOT", "NULL", Sequence("NO", "INHERIT", optional=True)),
+            "NULL",
             Sequence(
                 "CHECK",
                 Bracketed(Ref("ExpressionSegment")),
@@ -4010,7 +4903,13 @@ class ColumnConstraintSegment(ansi.ColumnConstraintSegment):
                     Ref("ExpressionSegment"),
                 ),
             ),
-            Sequence("GENERATED", "ALWAYS", "AS", Ref("ExpressionSegment"), "STORED"),
+            Sequence(
+                "GENERATED",
+                "ALWAYS",
+                "AS",
+                Bracketed(Ref("ExpressionSegment")),
+                OneOf("STORED", "VIRTUAL", optional=True),
+            ),
             Sequence(
                 "GENERATED",
                 OneOf("ALWAYS", Sequence("BY", "DEFAULT")),
@@ -4057,6 +4956,9 @@ class ColumnConstraintSegment(ansi.ColumnConstraintSegment):
             Sequence("INITIALLY", "IMMEDIATE"),
             optional=True,
         ),
+        # [ ENFORCED | NOT ENFORCED ] (PostgreSQL 18)
+        OneOf("ENFORCED", Sequence("NOT", "ENFORCED"), optional=True),
+        Sequence("NOT", "VALID", optional=True),
     )
 
 
@@ -4095,8 +4997,14 @@ class ForeignTableColumnConstraintSegment(ansi.ColumnConstraintSegment):
                     Ref("ExpressionSegment"),
                 ),
             ),
-            # GENERATED ALWAYS AS ( generation_expr ) STORED
-            Sequence("GENERATED", "ALWAYS", "AS", Ref("ExpressionSegment"), "STORED"),
+            # GENERATED ALWAYS AS ( generation_expr ) [ STORED | VIRTUAL ]
+            Sequence(
+                "GENERATED",
+                "ALWAYS",
+                "AS",
+                Bracketed(Ref("ExpressionSegment")),
+                OneOf("STORED", "VIRTUAL", optional=True),
+            ),
         ),
     )
 
@@ -4148,11 +5056,24 @@ class TableConstraintSegment(ansi.TableConstraintSegment):
     As specified in https://www.postgresql.org/docs/13/sql-altertable.html
     """
 
+    # ( column_name [, ... ] [, last_column_name WITHOUT OVERLAPS ] )
+    # https://www.postgresql.org/docs/18/sql-createtable.html
+    _temporal_column_list = Bracketed(
+        Delimited(Ref("ColumnReferenceSegment")),
+        Sequence("WITHOUT", "OVERLAPS", optional=True),
+    )
+
     match_grammar = Sequence(
         Sequence(  # [ CONSTRAINT <Constraint name> ]
             "CONSTRAINT", Ref("ObjectReferenceSegment"), optional=True
         ),
         OneOf(
+            # NOT NULL column_name [ NO INHERIT ] [ NOT VALID ] (PostgreSQL 18)
+            Sequence(
+                "NOT",
+                "NULL",
+                Ref("ColumnReferenceSegment"),
+            ),
             Sequence(
                 "CHECK",
                 Bracketed(Ref("ExpressionSegment")),
@@ -4166,13 +5087,13 @@ class TableConstraintSegment(ansi.TableConstraintSegment):
                     "DISTINCT",
                     optional=True,
                 ),
-                Ref("BracketedColumnReferenceListGrammar"),
+                _temporal_column_list,
                 Ref("IndexParametersSegment", optional=True),
             ),
             Sequence(  # PRIMARY KEY ( column_name [, ... ] ) index_parameters
                 Ref("PrimaryKeyGrammar"),
                 # Columns making up PRIMARY KEY constraint
-                Ref("BracketedColumnReferenceListGrammar"),
+                _temporal_column_list,
                 Ref("IndexParametersSegment", optional=True),
             ),
             Sequence(
@@ -4187,7 +5108,7 @@ class TableConstraintSegment(ansi.TableConstraintSegment):
                 "FOREIGN",
                 "KEY",
                 # Local columns making up FOREIGN KEY constraint
-                Ref("BracketedColumnReferenceListGrammar"),
+                Ref("BracketedForeignKeyColumnReferenceListGrammar"),
                 Ref(
                     "ReferenceDefinitionGrammar"
                 ),  # REFERENCES reftable [ ( refcolumn) ]
@@ -4198,6 +5119,8 @@ class TableConstraintSegment(ansi.TableConstraintSegment):
             OneOf(
                 Sequence("INITIALLY", "DEFERRED"), Sequence("INITIALLY", "IMMEDIATE")
             ),
+            # [ ENFORCED | NOT ENFORCED ] (PostgreSQL 18)
+            OneOf("ENFORCED", Sequence("NOT", "ENFORCED")),
             Sequence("NOT", "VALID"),
             Sequence("NO", "INHERIT"),
         ),
@@ -4347,6 +5270,67 @@ class ExclusionConstraintElementSegment(BaseSegment):
     )
 
 
+class AccessPermissionSegment(ansi.AccessPermissionSegment):
+    """An access permission, with the PostgreSQL-only privileges.
+
+    Adds `MAINTAIN` (PostgreSQL 17) and the `SET` / `ALTER SYSTEM` privileges
+    on configuration parameters (PostgreSQL 15).
+    https://www.postgresql.org/docs/current/sql-grant.html
+    """
+
+    match_grammar = ansi.AccessPermissionSegment.match_grammar.copy(
+        insert=[
+            Ref.keyword("MAINTAIN"),
+            Sequence("ALTER", "SYSTEM"),
+            Ref.keyword("SET"),
+        ],
+    )
+
+
+class AccessTargetSegment(ansi.AccessTargetSegment):
+    """The roles that a `GRANT` or `REVOKE` applies to.
+
+    Adds `CURRENT_ROLE`, `CURRENT_USER` and `SESSION_USER`, which can be mixed
+    with role names and `PUBLIC` in one list.
+    https://www.postgresql.org/docs/current/sql-grant.html
+    """
+
+    match_grammar = ansi.AccessTargetSegment.match_grammar.copy(
+        insert=[Delimited("PUBLIC", Ref("RoleSpecificationGrammar"))],
+        at=0,
+    )
+
+
+class AccessObjectSegment(ansi.AccessObjectSegment):
+    """An access object, with `PARAMETER` for configuration parameters.
+
+    https://www.postgresql.org/docs/current/sql-grant.html
+    """
+
+    match_grammar = ansi.AccessObjectSegment.match_grammar.copy(
+        insert=[
+            Sequence(
+                "PARAMETER",
+                Delimited(
+                    Sequence(
+                        Ref("ParameterNameSegment"),
+                        AnyNumberOf(
+                            Sequence(
+                                Ref("DotSegment"),
+                                Ref("ParameterNameSegment"),
+                                allow_gaps=False,
+                            ),
+                        ),
+                        allow_gaps=False,
+                    ),
+                    terminators=["TO", "FROM"],
+                ),
+            ),
+        ],
+        at=0,
+    )
+
+
 class AlterDefaultPrivilegesStatementSegment(BaseSegment):
     """`ALTER DEFAULT PRIVILEGES` statement.
 
@@ -4404,6 +5388,7 @@ class AlterDefaultPrivilegesObjectPrivilegesSegment(BaseSegment):
             "DELETE",
             "EXECUTE",
             "INSERT",
+            "MAINTAIN",
             "REFERENCES",
             "SELECT",
             "TRIGGER",
@@ -4429,6 +5414,7 @@ class AlterDefaultPrivilegesSchemaObjectsSegment(BaseSegment):
         "SEQUENCES",
         "TYPES",
         "SCHEMAS",
+        Sequence("LARGE", "OBJECTS"),
     )
 
 
@@ -4507,13 +5493,7 @@ class DropOwnedStatementSegment(BaseSegment):
         "OWNED",
         "BY",
         Delimited(
-            OneOf(
-                "CURRENT_ROLE",
-                "CURRENT_USER",
-                "SESSION_USER",
-                # must come last; CURRENT_USER isn't reserved:
-                Ref("RoleReferenceSegment"),
-            ),
+            Ref("RoleSpecificationGrammar"),
         ),
         Ref("DropBehaviorGrammar", optional=True),
     )
@@ -4533,22 +5513,10 @@ class ReassignOwnedStatementSegment(BaseSegment):
         "OWNED",
         "BY",
         Delimited(
-            OneOf(
-                "CURRENT_ROLE",
-                "CURRENT_USER",
-                "SESSION_USER",
-                # must come last; CURRENT_USER isn't reserved:
-                Ref("RoleReferenceSegment"),
-            ),
+            Ref("RoleSpecificationGrammar"),
         ),
         "TO",
-        OneOf(
-            "CURRENT_ROLE",
-            "CURRENT_USER",
-            "SESSION_USER",
-            # must come last; CURRENT_USER isn't reserved:
-            Ref("RoleReferenceSegment"),
-        ),
+        Ref("RoleSpecificationGrammar"),
     )
 
 
@@ -4615,6 +5583,23 @@ class CommentOnStatementSegment(BaseSegment):
                     Ref("IndexReferenceSegment"),
                 ),
                 Sequence(
+                    "LARGE",
+                    "OBJECT",
+                    Ref("NumericLiteralSegment"),
+                ),
+                Sequence(
+                    "OPERATOR",
+                    OneOf(
+                        Ref("OperatorSignatureGrammar"),
+                        Sequence(
+                            OneOf("CLASS", "FAMILY"),
+                            Ref("ObjectReferenceSegment"),
+                            "USING",
+                            Ref("IndexAccessMethodSegment"),
+                        ),
+                    ),
+                ),
+                Sequence(
                     "SCHEMA",
                     Ref("SchemaReferenceSegment"),
                 ),
@@ -4655,7 +5640,7 @@ class CommentOnStatementSegment(BaseSegment):
                         "PROCEDURE",
                         "ROUTINE",
                     ),
-                    Ref("ObjectReferenceSegment"),
+                    Ref("FunctionNameSegment"),
                     Bracketed(
                         Sequence(
                             # TODO: Is this too permissive?
@@ -4752,7 +5737,7 @@ class AlterIndexStatementSegment(BaseSegment):
                         Ref("NumericLiteralSegment"),
                         "SET",
                         "STATISTICS",
-                        Ref("NumericLiteralSegment"),
+                        Ref("StatisticsTargetGrammar"),
                     ),
                 ),
             ),
@@ -4785,12 +5770,12 @@ class ReindexStatementSegment(BaseSegment):
         "REINDEX",
         Bracketed(
             Delimited(
-                Sequence("CONCURRENTLY", Ref("BooleanLiteralGrammar", optional=True)),
+                Sequence("CONCURRENTLY", Ref("OptionBooleanGrammar", optional=True)),
                 Sequence(
                     "TABLESPACE",
                     Ref("TablespaceReferenceSegment"),
                 ),
-                Sequence("VERBOSE", Ref("BooleanLiteralGrammar", optional=True)),
+                Sequence("VERBOSE", Ref("OptionBooleanGrammar", optional=True)),
             ),
             optional=True,
         ),
@@ -4985,7 +5970,7 @@ class AlterSequenceStatementSegment(ansi.AlterSequenceStatementSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(Ref("ParameterNameSegment"), "CURRENT_USER", "SESSION_USER"),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence("RENAME", "TO", Ref("SequenceReferenceSegment")),
             Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
@@ -5066,12 +6051,7 @@ class AlterStatisticsStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    OneOf(Ref("ParameterNameSegment"), Ref("QuotedIdentifierSegment")),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "RENAME",
@@ -5087,7 +6067,7 @@ class AlterStatisticsStatementSegment(BaseSegment):
                     ),
                     Sequence(
                         "STATISTICS",
-                        Ref("NumericLiteralSegment"),
+                        Ref("StatisticsTargetGrammar"),
                     ),
                 ),
             ),
@@ -5119,17 +6099,26 @@ class DropStatisticsStatementSegment(BaseSegment):
 class AnalyzeStatementSegment(BaseSegment):
     """Analyze Statement Segment.
 
-    As specified in https://www.postgresql.org/docs/13/sql-analyze.html
+    As specified in https://www.postgresql.org/docs/18/sql-analyze.html
     """
 
     type = "analyze_statement"
 
-    _option = Sequence(
-        OneOf("VERBOSE", "SKIP_LOCKED"), Ref("BooleanLiteralGrammar", optional=True)
+    _option = OneOf(
+        Sequence(
+            OneOf("VERBOSE", "SKIP_LOCKED"), Ref("OptionBooleanGrammar", optional=True)
+        ),
+        Sequence(
+            "BUFFER_USAGE_LIMIT",
+            OneOf(Ref("NumericLiteralSegment"), Ref("QuotedLiteralSegment")),
+        ),
     )
 
     _tables_and_columns = Sequence(
+        # ONLY and * are PostgreSQL 18+.
+        Ref.keyword("ONLY", optional=True),
         Ref("TableReferenceSegment"),
+        Ref("StarSegment", optional=True),
         Bracketed(Delimited(Ref("ColumnReferenceSegment")), optional=True),
     )
 
@@ -5138,6 +6127,16 @@ class AnalyzeStatementSegment(BaseSegment):
         OneOf(Bracketed(Delimited(_option)), "VERBOSE", optional=True),
         Delimited(_tables_and_columns, optional=True),
     )
+
+
+class CheckpointStatementSegment(BaseSegment):
+    """A `CHECKPOINT` statement.
+
+    https://www.postgresql.org/docs/current/sql-checkpoint.html
+    """
+
+    type = "checkpoint_statement"
+    match_grammar = Ref.keyword("CHECKPOINT")
 
 
 # Adding PostgreSQL specific statements
@@ -5151,13 +6150,26 @@ class StatementSegment(ansi.StatementSegment):
             Ref("ReassignOwnedStatementSegment"),
             Ref("CommentOnStatementSegment"),
             Ref("AnalyzeStatementSegment"),
+            Ref("CheckpointStatementSegment"),
             Ref("CreateTableAsStatementSegment"),
             Ref("AlterTriggerStatementSegment"),
+            Ref("CreateEventTriggerStatementSegment"),
+            Ref("AlterEventTriggerStatementSegment"),
+            Ref("DropEventTriggerStatementSegment"),
+            Ref("CreateTransformStatementSegment"),
+            Ref("DropTransformStatementSegment"),
+            Ref("CreateLanguageStatementSegment"),
+            Ref("AlterLanguageStatementSegment"),
+            Ref("DropLanguageStatementSegment"),
             Ref("SetStatementSegment"),
+            Ref("SetTransactionStatementSegment"),
             Ref("AlterSystemStatementSegment"),
             Ref("AlterPolicyStatementSegment"),
             Ref("CreatePolicyStatementSegment"),
             Ref("DropPolicyStatementSegment"),
+            Ref("CreateRuleStatementSegment"),
+            Ref("AlterRuleStatementSegment"),
+            Ref("DropRuleStatementSegment"),
             Ref("CreateDomainStatementSegment"),
             Ref("AlterDomainStatementSegment"),
             Ref("DropDomainStatementSegment"),
@@ -5180,11 +6192,14 @@ class StatementSegment(ansi.StatementSegment):
             Ref("AlterProcedureStatementSegment"),
             Ref("CreateProcedureStatementSegment"),
             Ref("DropProcedureStatementSegment"),
+            Ref("AlterRoutineStatementSegment"),
+            Ref("DropRoutineStatementSegment"),
             Ref("CopyStatementSegment"),
             Ref("DoStatementSegment"),
             Ref("AlterIndexStatementSegment"),
             Ref("ReindexStatementSegment"),
             Ref("AlterRoleStatementSegment"),
+            Ref("AlterGroupStatementSegment"),
             Ref("CreateExtensionStatementSegment"),
             Ref("DropExtensionStatementSegment"),
             Ref("AlterExtensionStatementSegment"),
@@ -5199,15 +6214,30 @@ class StatementSegment(ansi.StatementSegment):
             Ref("CreateTextSearchConfigurationStatementSegment"),
             Ref("AlterTextSearchConfigurationStatementSegment"),
             Ref("DropTextSearchConfigurationStatementSegment"),
+            Ref("CreateTextSearchObjectStatementSegment"),
+            Ref("AlterTextSearchObjectStatementSegment"),
+            Ref("DropTextSearchObjectStatementSegment"),
             Ref("AlterSchemaStatementSegment"),
             Ref("LockTableStatementSegment"),
             Ref("ClusterStatementSegment"),
             Ref("CreateCollationStatementSegment"),
+            Ref("AlterCollationStatementSegment"),
             Ref("DropCollationStatementSegment"),
+            Ref("CreateConversionStatementSegment"),
+            Ref("AlterConversionStatementSegment"),
+            Ref("DropConversionStatementSegment"),
+            Ref("AlterLargeObjectStatementSegment"),
+            Ref("CreateTablespaceStatementSegment"),
+            Ref("AlterTablespaceStatementSegment"),
+            Ref("DropTablespaceStatementSegment"),
             Ref("CallStoredProcedureSegment"),
             Ref("CreateServerStatementSegment"),
+            Ref("AlterServerStatementSegment"),
+            Ref("DropServerStatementSegment"),
             Ref("CreateUserMappingStatementSegment"),
             Ref("ImportForeignSchemaStatementSegment"),
+            Ref("AlterUserMappingStatementSegment"),
+            Ref("DropUserMappingStatementSegment"),
             Ref("CreateForeignTableStatementSegment"),
             Ref("DropAggregateStatementSegment"),
             Ref("CreateAggregateStatementSegment"),
@@ -5218,9 +6248,21 @@ class StatementSegment(ansi.StatementSegment):
             Ref("ShowStatementSegment"),
             Ref("SetConstraintsStatementSegment"),
             Ref("CreateForeignDataWrapperStatementSegment"),
+            Ref("AlterForeignDataWrapperStatementSegment"),
+            Ref("DropForeignDataWrapperStatementSegment"),
             Ref("MetaCommandQueryBufferStatement"),
             Ref("DropForeignTableStatement"),
             Ref("CreateOperatorStatementSegment"),
+            Ref("AlterOperatorStatementSegment"),
+            Ref("DropOperatorStatementSegment"),
+            Ref("CreateOperatorFamilyStatementSegment"),
+            Ref("AlterOperatorFamilyStatementSegment"),
+            Ref("DropOperatorFamilyStatementSegment"),
+            Ref("CreateOperatorClassStatementSegment"),
+            Ref("AlterOperatorClassStatementSegment"),
+            Ref("DropOperatorClassStatementSegment"),
+            Ref("CreateAccessMethodStatementSegment"),
+            Ref("DropAccessMethodStatementSegment"),
             Ref("AlterForeignTableStatementSegment"),
             Ref("SecurityLabelStatementSegment"),
             Ref("PrepareStatementSegment"),
@@ -5228,6 +6270,10 @@ class StatementSegment(ansi.StatementSegment):
             Ref("DeallocateStatementSegment"),
             Ref("SetSessionAuthorizationStatementSegment"),
             Ref("ResetSessionAuthorizationStatementSegment"),
+            Ref("DeclareStatementSegment"),
+            Ref("FetchStatementSegment"),
+            Ref("MoveStatementSegment"),
+            Ref("CloseStatementSegment"),
         ],
     )
 
@@ -5347,6 +6393,204 @@ class DropTriggerStatementSegment(ansi.DropTriggerStatementSegment):
     )
 
 
+class CreateEventTriggerStatementSegment(BaseSegment):
+    """A `CREATE EVENT TRIGGER` statement.
+
+    https://www.postgresql.org/docs/current/sql-createeventtrigger.html
+    """
+
+    type = "create_event_trigger_statement"
+
+    # filter_variable IN (filter_value [, ... ])
+    _filter = Sequence(
+        Ref("SingleIdentifierGrammar"),
+        "IN",
+        Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+    )
+
+    match_grammar = Sequence(
+        "CREATE",
+        "EVENT",
+        "TRIGGER",
+        Ref("TriggerReferenceSegment"),
+        "ON",
+        # The event, e.g. ddl_command_start
+        Ref("SingleIdentifierGrammar"),
+        Sequence(
+            "WHEN",
+            _filter,
+            AnyNumberOf(Sequence("AND", _filter)),
+            optional=True,
+        ),
+        "EXECUTE",
+        OneOf("FUNCTION", "PROCEDURE"),
+        Ref("FunctionSegment"),
+    )
+
+
+class AlterEventTriggerStatementSegment(BaseSegment):
+    """An `ALTER EVENT TRIGGER` statement.
+
+    https://www.postgresql.org/docs/current/sql-altereventtrigger.html
+    """
+
+    type = "alter_event_trigger_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "EVENT",
+        "TRIGGER",
+        Ref("TriggerReferenceSegment"),
+        OneOf(
+            "DISABLE",
+            Sequence("ENABLE", OneOf("REPLICA", "ALWAYS", optional=True)),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("RENAME", "TO", Ref("TriggerReferenceSegment")),
+        ),
+    )
+
+
+class DropEventTriggerStatementSegment(BaseSegment):
+    """A `DROP EVENT TRIGGER` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropeventtrigger.html
+    """
+
+    type = "drop_event_trigger_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "EVENT",
+        "TRIGGER",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("TriggerReferenceSegment"),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateTransformStatementSegment(BaseSegment):
+    """A `CREATE TRANSFORM` statement.
+
+    https://www.postgresql.org/docs/current/sql-createtransform.html
+    """
+
+    type = "create_transform_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "TRANSFORM",
+        "FOR",
+        Ref("DatatypeSegment"),
+        "LANGUAGE",
+        Ref("SingleIdentifierGrammar"),
+        Bracketed(
+            Delimited(
+                Sequence(
+                    OneOf("FROM", "TO"),
+                    "SQL",
+                    "WITH",
+                    "FUNCTION",
+                    Ref("FunctionNameSegment"),
+                    Ref("FunctionParameterListGrammar", optional=True),
+                ),
+            ),
+        ),
+    )
+
+
+class DropTransformStatementSegment(BaseSegment):
+    """A `DROP TRANSFORM` statement.
+
+    https://www.postgresql.org/docs/current/sql-droptransform.html
+    """
+
+    type = "drop_transform_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "TRANSFORM",
+        Ref("IfExistsGrammar", optional=True),
+        "FOR",
+        Ref("DatatypeSegment"),
+        "LANGUAGE",
+        Ref("SingleIdentifierGrammar"),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateLanguageStatementSegment(BaseSegment):
+    """A `CREATE LANGUAGE` statement.
+
+    https://www.postgresql.org/docs/current/sql-createlanguage.html
+    """
+
+    type = "create_language_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        Ref.keyword("TRUSTED", optional=True),
+        Ref.keyword("PROCEDURAL", optional=True),
+        "LANGUAGE",
+        Ref("ObjectReferenceSegment"),
+        # Without a handler, this is the obsolete form that PostgreSQL runs as
+        # `CREATE EXTENSION`.
+        Sequence(
+            Indent,
+            "HANDLER",
+            Ref("FunctionNameSegment"),
+            Sequence("INLINE", Ref("FunctionNameSegment"), optional=True),
+            OneOf(
+                Sequence("VALIDATOR", Ref("FunctionNameSegment")),
+                Sequence("NO", "VALIDATOR"),
+                optional=True,
+            ),
+            Dedent,
+            optional=True,
+        ),
+    )
+
+
+class AlterLanguageStatementSegment(BaseSegment):
+    """An `ALTER LANGUAGE` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterlanguage.html
+    """
+
+    type = "alter_language_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        Ref.keyword("PROCEDURAL", optional=True),
+        "LANGUAGE",
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+        ),
+    )
+
+
+class DropLanguageStatementSegment(BaseSegment):
+    """A `DROP LANGUAGE` statement.
+
+    https://www.postgresql.org/docs/current/sql-droplanguage.html
+    """
+
+    type = "drop_language_statement"
+    match_grammar = Sequence(
+        "DROP",
+        Ref.keyword("PROCEDURAL", optional=True),
+        "LANGUAGE",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("ObjectReferenceSegment")),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
 class AliasExpressionSegment(ansi.AliasExpressionSegment):
     """A reference to an object with an `AS` clause.
 
@@ -5370,25 +6614,6 @@ class AliasExpressionSegment(ansi.AliasExpressionSegment):
                 ),
             ),
         ),
-        Dedent,
-    )
-
-
-class AsAliasExpressionSegment(BaseSegment):
-    """A reference to an object with an `AS` clause.
-
-    This is used in `InsertStatementSegment` in Postgres
-    since the `AS` is not optional in this context.
-
-    N.B. We keep as a separate segment since the `alias_expression`
-    type is required for rules to interpret the alias.
-    """
-
-    type = "alias_expression"
-    match_grammar = Sequence(
-        Indent,
-        Ref("AsAliasOperatorSegment", optional=False),
-        Ref("SingleIdentifierGrammar"),
         Dedent,
     )
 
@@ -5488,9 +6713,11 @@ class InsertStatementSegment(ansi.InsertStatementSegment):
     match_grammar = Sequence(
         "INSERT",
         "INTO",
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("AsAliasExpressionSegment", optional=True),
         Ref("BracketedColumnReferenceListGrammar", optional=True),
+        Dedent,
         Sequence("OVERRIDING", OneOf("SYSTEM", "USER"), "VALUE", optional=True),
         OneOf(
             Sequence("DEFAULT", "VALUES"),
@@ -5505,10 +6732,11 @@ class InsertStatementSegment(ansi.InsertStatementSegment):
         ),
         Sequence(
             "RETURNING",
+            Ref("ReturningOldNewAliasesGrammar", optional=True),
             Indent,
-            OneOf(
-                Ref("StarSegment"),
-                Delimited(
+            Delimited(
+                OneOf(
+                    Ref("StarSegment"),
                     Sequence(
                         Ref("ExpressionSegment"),
                         Ref("AsAliasExpressionSegment", optional=True),
@@ -5517,6 +6745,77 @@ class InsertStatementSegment(ansi.InsertStatementSegment):
             ),
             Dedent,
             optional=True,
+        ),
+    )
+
+
+class MergeMatchedClauseSegment(ansi.MergeMatchedClauseSegment):
+    """The `WHEN MATCHED` clause within a `MERGE` statement.
+
+    Overriding ANSI to allow `DO NOTHING`, which Postgres accepts as a merge
+    action alongside `UPDATE` and `DELETE`.
+    https://www.postgresql.org/docs/current/sql-merge.html
+    """
+
+    type = "merge_when_matched_clause"
+    match_grammar: Matchable = Sequence(
+        "WHEN",
+        "MATCHED",
+        Sequence("AND", Ref("ExpressionSegment"), optional=True),
+        "THEN",
+        Indent,
+        OneOf(
+            Ref("MergeUpdateClauseSegment"),
+            Ref("MergeDeleteClauseSegment"),
+            Sequence("DO", "NOTHING"),
+        ),
+        Dedent,
+    )
+
+
+class MergeNotMatchedClauseSegment(ansi.MergeNotMatchedClauseSegment):
+    """The `WHEN NOT MATCHED [BY TARGET]` clause within a `MERGE` statement.
+
+    Overriding ANSI to allow the optional `BY TARGET` qualifier (a PostgreSQL 17
+    synonym for the plain `WHEN NOT MATCHED`) and `DO NOTHING`, which Postgres
+    accepts as a merge action alongside `INSERT`.
+    https://www.postgresql.org/docs/current/sql-merge.html
+    """
+
+    type = "merge_when_not_matched_clause"
+    match_grammar: Matchable = Sequence(
+        "WHEN",
+        "NOT",
+        "MATCHED",
+        Sequence("BY", "TARGET", optional=True),
+        Sequence("AND", Ref("ExpressionSegment"), optional=True),
+        "THEN",
+        Indent,
+        OneOf(
+            Ref("MergeInsertClauseSegment"),
+            Sequence("DO", "NOTHING"),
+        ),
+        Dedent,
+    )
+
+
+class MergeInsertClauseSegment(ansi.MergeInsertClauseSegment):
+    """`INSERT` clause within the `MERGE` statement.
+
+    Overriding ANSI to allow `OVERRIDING { SYSTEM | USER } VALUE` and
+    `DEFAULT VALUES`, as in the `INSERT` statement.
+    https://www.postgresql.org/docs/current/sql-merge.html
+    """
+
+    match_grammar: Matchable = Sequence(
+        "INSERT",
+        Indent,
+        Ref("BracketedColumnReferenceListGrammar", optional=True),
+        Dedent,
+        Sequence("OVERRIDING", OneOf("SYSTEM", "USER"), "VALUE", optional=True),
+        OneOf(
+            Ref("ValuesClauseSegment"),
+            Sequence("DEFAULT", "VALUES"),
         ),
     )
 
@@ -5573,6 +6872,44 @@ class SetStatementSegment(BaseSegment):
     )
 
 
+class SetTransactionStatementSegment(BaseSegment):
+    """A `SET TRANSACTION` or `SET SESSION CHARACTERISTICS` statement.
+
+    https://www.postgresql.org/docs/current/sql-set-transaction.html
+    """
+
+    type = "set_transaction_statement"
+
+    match_grammar = Sequence(
+        "SET",
+        OneOf(
+            # SET TRANSACTION transaction_mode [, ...]
+            # SET TRANSACTION SNAPSHOT snapshot_id
+            # PostgreSQL's grammar also takes SESSION or LOCAL before these.
+            Sequence(
+                OneOf("SESSION", "LOCAL", optional=True),
+                "TRANSACTION",
+                OneOf(
+                    Sequence("SNAPSHOT", Ref("QuotedLiteralSegment")),
+                    Ref("TransactionModeListGrammar"),
+                ),
+            ),
+            # SET SESSION CHARACTERISTICS AS TRANSACTION transaction_mode [, ...]
+            # As with SET SESSION AUTHORIZATION, SESSION or LOCAL can come first.
+            Sequence(
+                OneOf(
+                    Sequence(Ref.keyword("LOCAL", optional=True), "SESSION"),
+                    Sequence(Ref.keyword("SESSION", optional=True), "SESSION"),
+                ),
+                "CHARACTERISTICS",
+                "AS",
+                "TRANSACTION",
+                Ref("TransactionModeListGrammar"),
+            ),
+        ),
+    )
+
+
 class AlterSystemStatementSegment(BaseSegment):
     """An `ALTER SYSTEM` statement.
 
@@ -5623,15 +6960,7 @@ class CreatePolicyStatementSegment(BaseSegment):
         ),
         Sequence(
             "TO",
-            Delimited(
-                OneOf(
-                    Ref("ObjectReferenceSegment"),
-                    "PUBLIC",
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                )
-            ),
+            Delimited("PUBLIC", Ref("RoleSpecificationGrammar")),
             optional=True,
         ),
         Sequence("USING", Bracketed(Ref("ExpressionSegment")), optional=True),
@@ -5666,9 +6995,11 @@ class CreateDomainStatementSegment(BaseSegment):
         Ref("ObjectReferenceSegment"),
         Sequence("AS", optional=True),
         Ref("DatatypeSegment"),
-        Sequence("COLLATE", Ref("CollationReferenceSegment"), optional=True),
-        Sequence("DEFAULT", Ref("ExpressionSegment"), optional=True),
+        # The synopsis puts COLLATE and DEFAULT before the constraints, but
+        # PostgreSQL takes them in any order, and pg_dump writes `NOT NULL DEFAULT 1`.
         AnyNumberOf(
+            Sequence("COLLATE", Ref("CollationReferenceSegment")),
+            Sequence("DEFAULT", Ref("ExpressionSegment")),
             Sequence(
                 Sequence(
                     "CONSTRAINT",
@@ -5741,12 +7072,7 @@ class AlterDomainStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    Ref("ObjectReferenceSegment"),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "RENAME",
@@ -5788,6 +7114,87 @@ class DropPolicyStatementSegment(BaseSegment):
     match_grammar = Sequence(
         "DROP",
         "POLICY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "ON",
+        Ref("TableReferenceSegment"),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateRuleStatementSegment(BaseSegment):
+    """A `CREATE RULE` statement.
+
+    https://www.postgresql.org/docs/current/sql-createrule.html
+    """
+
+    # A rule action is a SELECT, INSERT, UPDATE, DELETE or NOTIFY command.
+    _rule_action = OneOf(
+        Ref("SelectableGrammar"),
+        Ref("NotifyStatementSegment"),
+    )
+
+    type = "create_rule_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "RULE",
+        Ref("ObjectReferenceSegment"),
+        "AS",
+        "ON",
+        OneOf("SELECT", "INSERT", "UPDATE", "DELETE"),
+        "TO",
+        Ref("TableReferenceSegment"),
+        Ref("WhereClauseSegment", optional=True),
+        "DO",
+        OneOf("ALSO", "INSTEAD", optional=True),
+        OneOf(
+            "NOTHING",
+            # `( command ; command ... )`, where PostgreSQL also allows empty
+            # commands, so extra and trailing semicolons.
+            Bracketed(
+                AnyNumberOf(Ref("DelimiterGrammar")),
+                Delimited(
+                    _rule_action,
+                    delimiter=AnyNumberOf(Ref("DelimiterGrammar"), min_times=1),
+                    allow_trailing=True,
+                    optional=True,
+                ),
+            ),
+            _rule_action,
+        ),
+    )
+
+
+class AlterRuleStatementSegment(BaseSegment):
+    """An `ALTER RULE` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterrule.html
+    """
+
+    type = "alter_rule_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "RULE",
+        Ref("ObjectReferenceSegment"),
+        "ON",
+        Ref("TableReferenceSegment"),
+        "RENAME",
+        "TO",
+        Ref("ObjectReferenceSegment"),
+    )
+
+
+class DropRuleStatementSegment(BaseSegment):
+    """A `DROP RULE` statement.
+
+    https://www.postgresql.org/docs/current/sql-droprule.html
+    """
+
+    type = "drop_rule_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "RULE",
         Ref("IfExistsGrammar", optional=True),
         Ref("ObjectReferenceSegment"),
         "ON",
@@ -5838,6 +7245,81 @@ class DiscardStatementSegment(BaseSegment):
             "SEQUENCES",
             "TEMPORARY",
             "TEMP",
+        ),
+    )
+
+
+class TransactionStatementSegment(ansi.TransactionStatementSegment):
+    """A transaction control statement.
+
+    `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK` and `ABORT`, with
+    savepoints and two-phase commit.
+
+    https://www.postgresql.org/docs/current/sql-begin.html
+    https://www.postgresql.org/docs/current/sql-start-transaction.html
+    https://www.postgresql.org/docs/current/sql-commit.html
+    https://www.postgresql.org/docs/current/sql-rollback.html
+    https://www.postgresql.org/docs/current/sql-abort.html
+    https://www.postgresql.org/docs/current/sql-savepoint.html
+    https://www.postgresql.org/docs/current/sql-release-savepoint.html
+    https://www.postgresql.org/docs/current/sql-rollback-to.html
+    https://www.postgresql.org/docs/current/sql-prepare-transaction.html
+    https://www.postgresql.org/docs/current/sql-commit-prepared.html
+    https://www.postgresql.org/docs/current/sql-rollback-prepared.html
+    """
+
+    _and_chain = Sequence("AND", Ref.keyword("NO", optional=True), "CHAIN")
+
+    match_grammar = OneOf(
+        # BEGIN [ WORK | TRANSACTION ] [ transaction_mode [, ...] ]
+        Sequence(
+            "BEGIN",
+            OneOf("TRANSACTION", "WORK", optional=True),
+            Ref("TransactionModeListGrammar", optional=True),
+        ),
+        # START TRANSACTION [ transaction_mode [, ...] ]
+        Sequence(
+            "START",
+            "TRANSACTION",
+            Ref("TransactionModeListGrammar", optional=True),
+        ),
+        # COMMIT | END | ABORT [ WORK | TRANSACTION ] [ AND [ NO ] CHAIN ]
+        Sequence(
+            OneOf("COMMIT", "END", "ABORT"),
+            OneOf("TRANSACTION", "WORK", optional=True),
+            Sequence(_and_chain, optional=True),
+        ),
+        # ROLLBACK [ WORK | TRANSACTION ] [ AND [ NO ] CHAIN ]
+        # ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] savepoint_name
+        Sequence(
+            "ROLLBACK",
+            OneOf("TRANSACTION", "WORK", optional=True),
+            OneOf(
+                _and_chain,
+                Sequence(
+                    "TO",
+                    Ref.keyword("SAVEPOINT", optional=True),
+                    Ref("ObjectReferenceSegment"),
+                ),
+                optional=True,
+            ),
+        ),
+        # SAVEPOINT savepoint_name
+        Sequence("SAVEPOINT", Ref("ObjectReferenceSegment")),
+        # RELEASE [ SAVEPOINT ] savepoint_name
+        Sequence(
+            "RELEASE",
+            Ref.keyword("SAVEPOINT", optional=True),
+            Ref("ObjectReferenceSegment"),
+        ),
+        # PREPARE TRANSACTION transaction_id
+        Sequence("PREPARE", "TRANSACTION", Ref("QuotedLiteralSegment")),
+        # COMMIT PREPARED transaction_id
+        # ROLLBACK PREPARED transaction_id
+        Sequence(
+            OneOf("COMMIT", "ROLLBACK"),
+            "PREPARED",
+            Ref("QuotedLiteralSegment"),
         ),
     )
 
@@ -5895,6 +7377,7 @@ class TruncateStatementSegment(ansi.TruncateStatementSegment):
     match_grammar = Sequence(
         "TRUNCATE",
         Ref.keyword("TABLE", optional=True),
+        Indent,
         Delimited(
             OneOf(
                 Sequence(
@@ -5907,6 +7390,7 @@ class TruncateStatementSegment(ansi.TruncateStatementSegment):
                 ),
             ),
         ),
+        Dedent,
         Sequence(
             OneOf("RESTART", "CONTINUE"),
             "IDENTITY",
@@ -5922,7 +7406,7 @@ class TruncateStatementSegment(ansi.TruncateStatementSegment):
 class CopyStatementSegment(BaseSegment):
     """A `COPY` statement.
 
-    As Specified in https://www.postgresql.org/docs/14/sql-copy.html
+    As Specified in https://www.postgresql.org/docs/current/sql-copy.html
     """
 
     type = "copy_statement"
@@ -5946,11 +7430,22 @@ class CopyStatementSegment(BaseSegment):
         Bracketed(
             Delimited(
                 AnySetOf(
-                    Sequence("FORMAT", Ref("SingleIdentifierGrammar")),
-                    Sequence("FREEZE", Ref("BooleanLiteralGrammar", optional=True)),
+                    Sequence(
+                        "FORMAT",
+                        OneOf(
+                            Ref("SingleIdentifierGrammar"),
+                            "BINARY",
+                        ),
+                    ),
+                    Sequence("FREEZE", Ref("OptionBooleanGrammar", optional=True)),
                     Sequence("DELIMITER", Ref("QuotedLiteralSegment")),
                     Sequence("NULL", Ref("QuotedLiteralSegment")),
-                    Sequence("HEADER", Ref("BooleanLiteralGrammar", optional=True)),
+                    # PostgreSQL 16+
+                    Sequence("DEFAULT", Ref("QuotedLiteralSegment")),
+                    Sequence(
+                        "HEADER",
+                        OneOf(Ref("OptionBooleanGrammar"), "MATCH", optional=True),
+                    ),
                     Sequence("QUOTE", Ref("QuotedLiteralSegment")),
                     Sequence("ESCAPE", Ref("QuotedLiteralSegment")),
                     Sequence(
@@ -5962,13 +7457,25 @@ class CopyStatementSegment(BaseSegment):
                     ),
                     Sequence(
                         "FORCE_NOT_NULL",
-                        Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                        OneOf(
+                            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                            Ref("StarSegment"),
+                        ),
                     ),
                     Sequence(
                         "FORCE_NULL",
-                        Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                        OneOf(
+                            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                            Ref("StarSegment"),
+                        ),
                     ),
+                    # PostgreSQL 17+
+                    Sequence("ON_ERROR", OneOf("STOP", "IGNORE")),
+                    # PostgreSQL 18+
+                    Sequence("REJECT_LIMIT", Ref("NumericLiteralSegment")),
                     Sequence("ENCODING", Ref("QuotedLiteralSegment")),
+                    # PostgreSQL 17+ (SILENT added in 18)
+                    Sequence("LOG_VERBOSITY", OneOf("DEFAULT", "VERBOSE", "SILENT")),
                 )
             )
         ),
@@ -6140,9 +7647,9 @@ class DoStatementSegment(BaseSegment):
 class CTEDefinitionSegment(ansi.CTEDefinitionSegment):
     """A CTE Definition from a WITH statement.
 
-    https://www.postgresql.org/docs/14/queries-with.html
+    https://www.postgresql.org/docs/17/queries-with.html
 
-    Data-Modifying Statements (INSERT, UPDATE, DELETE) in WITH are
+    Data-Modifying Statements (INSERT, UPDATE, DELETE, MERGE) in WITH are
     matched by ansi.SelectableGrammar > NonWithSelectableGrammar.
     """
 
@@ -6186,6 +7693,7 @@ class ValuesClauseSegment(ansi.ValuesClauseSegment):
 
     match_grammar = Sequence(
         "VALUES",
+        Indent,
         Delimited(
             Bracketed(
                 Delimited(
@@ -6197,9 +7705,45 @@ class ValuesClauseSegment(ansi.ValuesClauseSegment):
                 parse_mode=ParseMode.GREEDY,
             ),
         ),
+        Dedent,
         Ref("AliasExpressionSegment", optional=True),
         Ref("OrderByClauseSegment", optional=True),
         Ref("LimitClauseSegment", optional=True),
+    )
+
+
+class UnorderedExplicitTableSegment(BaseSegment):
+    """A `TABLE` command, short for `SELECT * FROM table_name`.
+
+    This version has no ORDER BY, LIMIT etc., so that in a set expression
+    those clauses belong to the set expression.
+
+    https://www.postgresql.org/docs/current/sql-select.html#SQL-TABLE
+    """
+
+    type = "explicit_table"
+    match_grammar: Matchable = Sequence(
+        "TABLE",
+        Ref.keyword("ONLY", optional=True),
+        Ref("TableReferenceSegment"),
+        Ref("StarSegment", optional=True),
+    )
+
+
+class ExplicitTableSegment(UnorderedExplicitTableSegment):
+    """A `TABLE` command, which can be followed by ORDER BY, LIMIT etc.
+
+    https://www.postgresql.org/docs/current/sql-select.html#SQL-TABLE
+    """
+
+    match_grammar: Matchable = UnorderedExplicitTableSegment.match_grammar.copy(
+        insert=[
+            Ref("OrderByClauseSegment", optional=True),
+            Ref("LimitClauseSegment", optional=True),
+            Ref("OffsetClauseSegment", optional=True),
+            Ref("FetchClauseSegment", optional=True),
+            Ref("ForClauseSegment", optional=True),
+        ],
     )
 
 
@@ -6213,9 +7757,11 @@ class DeleteStatementSegment(ansi.DeleteStatementSegment):
         "DELETE",
         "FROM",
         Ref.keyword("ONLY", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("StarSegment", optional=True),
         Ref("AliasExpressionSegment", optional=True),
+        Dedent,
         Sequence(
             "USING",
             Indent,
@@ -6236,10 +7782,11 @@ class DeleteStatementSegment(ansi.DeleteStatementSegment):
         ),
         Sequence(
             "RETURNING",
+            Ref("ReturningOldNewAliasesGrammar", optional=True),
             Indent,
-            OneOf(
-                Ref("StarSegment"),
-                Delimited(
+            Delimited(
+                OneOf(
+                    Ref("StarSegment"),
                     Sequence(
                         Ref("ExpressionSegment"),
                         Ref("AliasExpressionSegment", optional=True),
@@ -6342,10 +7889,11 @@ class UpdateStatementSegment(BaseSegment):
         ),
         Sequence(
             "RETURNING",
+            Ref("ReturningOldNewAliasesGrammar", optional=True),
             Indent,
-            OneOf(
-                Ref("StarSegment"),
-                Delimited(
+            Delimited(
+                OneOf(
+                    Ref("StarSegment"),
                     Sequence(
                         Ref("ExpressionSegment"),
                         Ref("AliasExpressionSegment", optional=True),
@@ -6459,12 +8007,7 @@ class AlterTextSearchConfigurationStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    Ref("ObjectReferenceSegment"),
-                    "CURRENT_ROLE",
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "SET",
@@ -6493,6 +8036,82 @@ class DropTextSearchConfigurationStatementSegment(BaseSegment):
     )
 
 
+class CreateTextSearchObjectStatementSegment(BaseSegment):
+    """A `CREATE TEXT SEARCH DICTIONARY`, `PARSER` or `TEMPLATE` statement.
+
+    https://www.postgresql.org/docs/current/sql-createtsdictionary.html
+    https://www.postgresql.org/docs/current/sql-createtsparser.html
+    https://www.postgresql.org/docs/current/sql-createtstemplate.html
+    """
+
+    type = "create_text_search_object_statement"
+    match_grammar: Matchable = Sequence(
+        "CREATE",
+        "TEXT",
+        "SEARCH",
+        OneOf("DICTIONARY", "PARSER", "TEMPLATE"),
+        Ref("ObjectReferenceSegment"),
+        Ref("DefinitionParametersSegment"),
+    )
+
+
+class AlterTextSearchObjectStatementSegment(BaseSegment):
+    """An `ALTER TEXT SEARCH DICTIONARY`, `PARSER` or `TEMPLATE` statement.
+
+    https://www.postgresql.org/docs/current/sql-altertsdictionary.html
+    https://www.postgresql.org/docs/current/sql-altertsparser.html
+    https://www.postgresql.org/docs/current/sql-altertstemplate.html
+    """
+
+    type = "alter_text_search_object_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        "TEXT",
+        "SEARCH",
+        OneOf(
+            Sequence(
+                "DICTIONARY",
+                Ref("ObjectReferenceSegment"),
+                OneOf(
+                    # The options of the dictionary's template.
+                    Ref("DefinitionParametersSegment"),
+                    Sequence(
+                        "OWNER",
+                        "TO",
+                        Ref("RoleSpecificationGrammar"),
+                    ),
+                    Ref("TextSearchObjectRenameOrSetSchemaGrammar"),
+                ),
+            ),
+            Sequence(
+                OneOf("PARSER", "TEMPLATE"),
+                Ref("ObjectReferenceSegment"),
+                Ref("TextSearchObjectRenameOrSetSchemaGrammar"),
+            ),
+        ),
+    )
+
+
+class DropTextSearchObjectStatementSegment(BaseSegment):
+    """A `DROP TEXT SEARCH DICTIONARY`, `PARSER` or `TEMPLATE` statement.
+
+    https://www.postgresql.org/docs/current/sql-droptsdictionary.html
+    https://www.postgresql.org/docs/current/sql-droptsparser.html
+    https://www.postgresql.org/docs/current/sql-droptstemplate.html
+    """
+
+    type = "drop_text_search_object_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        "TEXT",
+        "SEARCH",
+        OneOf("DICTIONARY", "PARSER", "TEMPLATE"),
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("ObjectReferenceSegment")),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
 class AlterTypeStatementSegment(BaseSegment):
     """An `ALTER TYPE` statement.
 
@@ -6508,12 +8127,7 @@ class AlterTypeStatementSegment(BaseSegment):
             Sequence(
                 "OWNER",
                 "TO",
-                OneOf(
-                    "CURRENT_USER",
-                    "SESSION_USER",
-                    "CURRENT_ROLE",
-                    Ref("ObjectReferenceSegment"),
-                ),
+                Ref("RoleSpecificationGrammar"),
             ),
             Sequence(
                 "RENAME",
@@ -6601,44 +8215,35 @@ class CreateCollationStatementSegment(BaseSegment):
         Ref("IfNotExistsGrammar", optional=True),
         Ref("ObjectReferenceSegment"),
         OneOf(
-            Bracketed(
-                Delimited(
-                    Sequence(
-                        "LOCALE",
-                        Ref("EqualsSegment"),
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                    Sequence(
-                        "LC_COLLATE",
-                        Ref("EqualsSegment"),
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                    Sequence(
-                        "LC_CTYPE",
-                        Ref("EqualsSegment"),
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                    Sequence(
-                        "PROVIDER",
-                        Ref("EqualsSegment"),
-                        OneOf("ICU", "LIBC"),
-                    ),
-                    Sequence(
-                        "DETERMINISTIC",
-                        Ref("EqualsSegment"),
-                        Ref("BooleanLiteralGrammar"),
-                    ),
-                    Sequence(
-                        "VERSION",
-                        Ref("EqualsSegment"),
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                )
-            ),
+            Ref("DefinitionParametersSegment"),
             Sequence(
                 "FROM",
                 Ref("ObjectReferenceSegment"),
             ),
+        ),
+    )
+
+
+class AlterCollationStatementSegment(BaseSegment):
+    """An `ALTER COLLATION` statement.
+
+    https://www.postgresql.org/docs/current/sql-altercollation.html
+    """
+
+    type = "alter_collation_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "COLLATION",
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("REFRESH", "VERSION"),
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
         ),
     )
 
@@ -6656,6 +8261,142 @@ class DropCollationStatementSegment(BaseSegment):
         Ref("IfExistsGrammar", optional=True),
         Ref("ObjectReferenceSegment"),
         Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateConversionStatementSegment(BaseSegment):
+    """A `CREATE CONVERSION` statement.
+
+    https://www.postgresql.org/docs/current/sql-createconversion.html
+    """
+
+    type = "create_conversion_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        Ref.keyword("DEFAULT", optional=True),
+        "CONVERSION",
+        Ref("ObjectReferenceSegment"),
+        "FOR",
+        Ref("QuotedLiteralSegment"),
+        "TO",
+        Ref("QuotedLiteralSegment"),
+        "FROM",
+        Ref("FunctionNameSegment"),
+    )
+
+
+class AlterConversionStatementSegment(BaseSegment):
+    """An `ALTER CONVERSION` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterconversion.html
+    """
+
+    type = "alter_conversion_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "CONVERSION",
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence("OWNER", "TO", Ref("RoleSpecificationGrammar")),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+        ),
+    )
+
+
+class DropConversionStatementSegment(BaseSegment):
+    """A `DROP CONVERSION` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropconversion.html
+    """
+
+    type = "drop_conversion_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "CONVERSION",
+        Ref("IfExistsGrammar", optional=True),
+        # The synopsis shows one name, but PostgreSQL also accepts a list:
+        # `DROP CONVERSION c1, c2`.
+        Delimited(Ref("ObjectReferenceSegment")),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class AlterLargeObjectStatementSegment(BaseSegment):
+    """An `ALTER LARGE OBJECT` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterlargeobject.html
+    """
+
+    type = "alter_large_object_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "LARGE",
+        "OBJECT",
+        Ref("NumericLiteralSegment"),
+        "OWNER",
+        "TO",
+        Ref("RoleSpecificationGrammar"),
+    )
+
+
+class CreateTablespaceStatementSegment(BaseSegment):
+    """A `CREATE TABLESPACE` statement.
+
+    https://www.postgresql.org/docs/current/sql-createtablespace.html
+    """
+
+    type = "create_tablespace_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        "TABLESPACE",
+        Ref("TablespaceReferenceSegment"),
+        Sequence(
+            "OWNER",
+            Ref("RoleSpecificationGrammar"),
+            optional=True,
+        ),
+        "LOCATION",
+        Ref("QuotedLiteralSegment"),
+        Sequence("WITH", Ref("RelationOptionsSegment"), optional=True),
+    )
+
+
+class AlterTablespaceStatementSegment(BaseSegment):
+    """An `ALTER TABLESPACE` statement.
+
+    https://www.postgresql.org/docs/current/sql-altertablespace.html
+    """
+
+    type = "alter_tablespace_statement"
+    match_grammar = Sequence(
+        "ALTER",
+        "TABLESPACE",
+        Ref("TablespaceReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("TablespaceReferenceSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence(OneOf("SET", "RESET"), Ref("RelationOptionsSegment")),
+        ),
+    )
+
+
+class DropTablespaceStatementSegment(BaseSegment):
+    """A `DROP TABLESPACE` statement.
+
+    https://www.postgresql.org/docs/current/sql-droptablespace.html
+    """
+
+    type = "drop_tablespace_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "TABLESPACE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("TablespaceReferenceSegment"),
     )
 
 
@@ -6721,8 +8462,25 @@ class LockTableStatementSegment(BaseSegment):
     )
 
 
+class ClusterOptionSegment(BaseSegment):
+    """A parenthesised option in a `CLUSTER` statement.
+
+    https://www.postgresql.org/docs/current/sql-cluster.html
+    """
+
+    type = "cluster_option"
+    match_grammar = Sequence(
+        "VERBOSE",
+        Ref("OptionBooleanGrammar", optional=True),
+    )
+
+
 class ClusterStatementSegment(BaseSegment):
     """A `CLUSTER` statement.
+
+    PostgreSQL accepts either the legacy bare `VERBOSE` keyword or a
+    parenthesised option list. Both are kept so that older maintenance
+    scripts keep parsing.
 
     https://www.postgresql.org/docs/current/sql-cluster.html
     """
@@ -6730,6 +8488,10 @@ class ClusterStatementSegment(BaseSegment):
     type = "cluster_statement"
     match_grammar = Sequence(
         "CLUSTER",
+        Sequence(
+            Bracketed(Delimited(Ref("ClusterOptionSegment"))),
+            optional=True,
+        ),
         Ref.keyword("VERBOSE", optional=True),
         OneOf(
             Sequence(
@@ -6739,6 +8501,27 @@ class ClusterStatementSegment(BaseSegment):
             Sequence(Ref("IndexReferenceSegment"), "ON", Ref("TableReferenceSegment")),
             optional=True,
         ),
+    )
+
+
+class TableReferenceSegment(ansi.ObjectReferenceSegment):
+    """A reference to a table, CTE, subquery or alias.
+
+    We override this for Postgres to allow keywords after the first part of a
+    qualified name (e.g. ``my_schema.case``), as ColumnReferenceSegment does.
+    """
+
+    type = "table_reference"
+    match_grammar: Matchable = Sequence(
+        Ref("SingleIdentifierGrammar"),
+        AnyNumberOf(
+            Sequence(
+                Ref("ObjectReferenceDelimiterGrammar"),
+                Ref("SingleIdentifierFullGrammar"),
+                allow_gaps=False,
+            ),
+        ),
+        allow_gaps=False,
     )
 
 
@@ -6811,7 +8594,12 @@ class TableExpressionSegment(ansi.TableExpressionSegment):
             Ref("FunctionSegment"),
             Sequence("WITH", "ORDINALITY", optional=True),
         ),
-        Ref("TableReferenceSegment"),
+        # `TABLE` is a reserved word in PostgreSQL, so `(TABLE t)` is a TABLE
+        # command, not a table named `table` with the alias `t`.
+        Ref(
+            "TableReferenceSegment",
+            exclude=Sequence("TABLE", Ref("SingleIdentifierGrammar")),
+        ),
         # Nested Selects
         Bracketed(Ref("SelectableGrammar")),
         Bracketed(Ref("MergeStatementSegment")),
@@ -6845,6 +8633,52 @@ class CreateServerStatementSegment(BaseSegment):
     )
 
 
+class AlterServerStatementSegment(BaseSegment):
+    """An `ALTER SERVER` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterserver.html
+    """
+
+    type = "alter_server_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        "SERVER",
+        Ref("ServerReferenceSegment"),
+        OneOf(
+            Sequence(
+                Indent,
+                # PostgreSQL also takes `VERSION NULL`, which clears the version.
+                Sequence("VERSION", OneOf(Ref("QuotedLiteralSegment"), "NULL")),
+                Ref("AlterOptionsGrammar", optional=True),
+                Dedent,
+            ),
+            Sequence(Indent, Ref("AlterOptionsGrammar"), Dedent),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("RENAME", "TO", Ref("ServerReferenceSegment")),
+        ),
+    )
+
+
+class DropServerStatementSegment(BaseSegment):
+    """A `DROP SERVER` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropserver.html
+    """
+
+    type = "drop_server_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        "SERVER",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("ServerReferenceSegment")),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
 class CreateUserMappingStatementSegment(BaseSegment):
     """Create user mapping statement.
 
@@ -6857,14 +8691,50 @@ class CreateUserMappingStatementSegment(BaseSegment):
         Ref("CreateUserMappingGrammar"),
         Ref("IfNotExistsGrammar", optional=True),
         "FOR",
-        OneOf(
-            "PUBLIC",
-            Ref("SingleIdentifierGrammar"),
-            Ref("SessionInformationUserFunctionsGrammar"),
-        ),
+        Ref("UserMappingUserGrammar"),
         "SERVER",
         Ref("ServerReferenceSegment"),
         Ref("OptionsGrammar", optional=True),
+    )
+
+
+class AlterUserMappingStatementSegment(BaseSegment):
+    """An `ALTER USER MAPPING` statement.
+
+    https://www.postgresql.org/docs/current/sql-alterusermapping.html
+    """
+
+    type = "alter_user_mapping_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        "USER",
+        "MAPPING",
+        "FOR",
+        Ref("UserMappingUserGrammar"),
+        "SERVER",
+        Ref("ServerReferenceSegment"),
+        Indent,
+        Ref("AlterOptionsGrammar"),
+        Dedent,
+    )
+
+
+class DropUserMappingStatementSegment(BaseSegment):
+    """A `DROP USER MAPPING` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropusermapping.html
+    """
+
+    type = "drop_user_mapping_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        "USER",
+        "MAPPING",
+        Ref("IfExistsGrammar", optional=True),
+        "FOR",
+        Ref("UserMappingUserGrammar"),
+        "SERVER",
+        Ref("ServerReferenceSegment"),
     )
 
 
@@ -7147,34 +9017,22 @@ class CreateOperatorStatementSegment(BaseSegment):
     match_grammar = Sequence(
         "CREATE",
         "OPERATOR",
-        AnyNumberOf(
-            RegexParser(r"^[+\-*/<>=~!@#%^&|`?]+$", SymbolSegment, "commutator"),
-        ),
+        Ref("OperatorNameSegment"),
         Bracketed(
             Delimited(
                 Sequence(
                     OneOf("LEFTARG", "RIGHTARG"),
                     Ref("EqualsSegment"),
-                    Ref("ObjectReferenceSegment"),
+                    Ref("DatatypeSegment"),
                     optional=True,
                 ),
                 Sequence(
-                    "COMMUTATOR",
+                    OneOf("COMMUTATOR", "NEGATOR"),
                     Ref("EqualsSegment"),
-                    AnyNumberOf(
-                        RegexParser(
-                            r"^[+\-*/<>=~!@#%^&|`?]+$", SymbolSegment, "commutator"
-                        ),
-                    ),
-                    optional=True,
-                ),
-                Sequence(
-                    "NEGATOR",
-                    Ref("EqualsSegment"),
-                    AnyNumberOf(
-                        RegexParser(
-                            r"^[+\-*/<>=~!@#%^&|`?]+$", SymbolSegment, "negator"
-                        ),
+                    OneOf(
+                        Ref("OperatorNameSegment"),
+                        # pg_dump writes `OPERATOR(schema.name)`.
+                        Ref("QualifiedOperatorSegment"),
                     ),
                     optional=True,
                 ),
@@ -7188,6 +9046,284 @@ class CreateOperatorStatementSegment(BaseSegment):
                 Ref.keyword("MERGES", optional=True),
             )
         ),
+    )
+
+
+class AlterOperatorStatementSegment(BaseSegment):
+    """An `ALTER OPERATOR` statement.
+
+    https://www.postgresql.org/docs/current/sql-alteroperator.html
+    """
+
+    type = "alter_operator_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "OPERATOR",
+        Ref("OperatorSignatureGrammar"),
+        OneOf(
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+            Sequence(
+                "SET",
+                Bracketed(
+                    Delimited(
+                        Sequence(
+                            OneOf("RESTRICT", "JOIN"),
+                            Ref("EqualsSegment"),
+                            OneOf("NONE", Ref("FunctionNameSegment")),
+                        ),
+                        Sequence(
+                            OneOf("COMMUTATOR", "NEGATOR"),
+                            Ref("EqualsSegment"),
+                            OneOf(
+                                Ref("OperatorNameSegment"),
+                                Ref("QualifiedOperatorSegment"),
+                            ),
+                        ),
+                        "HASHES",
+                        "MERGES",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+class DropOperatorStatementSegment(BaseSegment):
+    """A `DROP OPERATOR` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropoperator.html
+    """
+
+    type = "drop_operator_statement"
+
+    match_grammar = Sequence(
+        "DROP",
+        "OPERATOR",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("OperatorSignatureGrammar")),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateOperatorFamilyStatementSegment(BaseSegment):
+    """A `CREATE OPERATOR FAMILY` statement.
+
+    https://www.postgresql.org/docs/current/sql-createopfamily.html
+    """
+
+    type = "create_operator_family_statement"
+    match_grammar: Matchable = Sequence(
+        "CREATE",
+        "OPERATOR",
+        "FAMILY",
+        Ref("OperatorFamilyReferenceSegment"),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+    )
+
+
+class OperatorFamilyAddMemberSegment(BaseSegment):
+    """An `ADD` member clause of `ALTER OPERATOR FAMILY`.
+
+    https://www.postgresql.org/docs/current/sql-alteropfamily.html
+    """
+
+    type = "operator_family_add_member"
+    match_grammar: Matchable = Ref("OperatorClassMemberGrammar")
+
+
+class OperatorFamilyDropMemberSegment(BaseSegment):
+    """A `DROP` member clause of `ALTER OPERATOR FAMILY`.
+
+    https://www.postgresql.org/docs/current/sql-alteropfamily.html
+    """
+
+    type = "operator_family_drop_member"
+    match_grammar: Matchable = Sequence(
+        OneOf("OPERATOR", "FUNCTION"),
+        Ref("NumericLiteralSegment"),
+        Bracketed(Delimited(Ref("DatatypeSegment"))),
+    )
+
+
+class AlterOperatorFamilyStatementSegment(BaseSegment):
+    """An `ALTER OPERATOR FAMILY` statement.
+
+    https://www.postgresql.org/docs/current/sql-alteropfamily.html
+    """
+
+    type = "alter_operator_family_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        "OPERATOR",
+        "FAMILY",
+        Ref("OperatorFamilyReferenceSegment"),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+        OneOf(
+            Sequence(
+                "ADD",
+                Delimited(Ref("OperatorFamilyAddMemberSegment")),
+            ),
+            Sequence(
+                "DROP",
+                Delimited(Ref("OperatorFamilyDropMemberSegment")),
+            ),
+            Sequence("RENAME", "TO", Ref("OperatorFamilyReferenceSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+        ),
+    )
+
+
+class DropOperatorFamilyStatementSegment(BaseSegment):
+    """A `DROP OPERATOR FAMILY` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropopfamily.html
+    """
+
+    type = "drop_operator_family_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        "OPERATOR",
+        "FAMILY",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("OperatorFamilyReferenceSegment")),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class OperatorClassItemSegment(BaseSegment):
+    """An `OPERATOR`, `FUNCTION` or `STORAGE` item of `CREATE OPERATOR CLASS`.
+
+    https://www.postgresql.org/docs/current/sql-createopclass.html
+    """
+
+    type = "operator_class_item"
+    match_grammar: Matchable = OneOf(
+        Ref("OperatorClassMemberGrammar"),
+        Sequence("STORAGE", Ref("DatatypeSegment")),
+    )
+
+
+class CreateOperatorClassStatementSegment(BaseSegment):
+    """A `CREATE OPERATOR CLASS` statement.
+
+    https://www.postgresql.org/docs/current/sql-createopclass.html
+    """
+
+    type = "create_operator_class_statement"
+    match_grammar: Matchable = Sequence(
+        "CREATE",
+        "OPERATOR",
+        "CLASS",
+        Ref("OperatorClassReferenceSegment"),
+        Ref.keyword("DEFAULT", optional=True),
+        "FOR",
+        "TYPE",
+        Ref("DatatypeSegment"),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+        Sequence("FAMILY", Ref("OperatorFamilyReferenceSegment"), optional=True),
+        "AS",
+        Delimited(Ref("OperatorClassItemSegment")),
+    )
+
+
+class AlterOperatorClassStatementSegment(BaseSegment):
+    """An `ALTER OPERATOR CLASS` statement.
+
+    https://www.postgresql.org/docs/current/sql-alteropclass.html
+    """
+
+    type = "alter_operator_class_statement"
+    match_grammar: Matchable = Sequence(
+        "ALTER",
+        "OPERATOR",
+        "CLASS",
+        Ref("OperatorClassReferenceSegment"),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("OperatorClassReferenceSegment")),
+            Sequence(
+                "OWNER",
+                "TO",
+                Ref("RoleSpecificationGrammar"),
+            ),
+            Sequence("SET", "SCHEMA", Ref("SchemaReferenceSegment")),
+        ),
+    )
+
+
+class DropOperatorClassStatementSegment(BaseSegment):
+    """A `DROP OPERATOR CLASS` statement.
+
+    https://www.postgresql.org/docs/current/sql-dropopclass.html
+    """
+
+    type = "drop_operator_class_statement"
+    match_grammar: Matchable = Sequence(
+        "DROP",
+        "OPERATOR",
+        "CLASS",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("OperatorClassReferenceSegment")),
+        "USING",
+        Ref("IndexAccessMethodSegment"),
+        Ref("DropBehaviorGrammar", optional=True),
+    )
+
+
+class CreateAccessMethodStatementSegment(BaseSegment):
+    """A `CREATE ACCESS METHOD` statement.
+
+    https://www.postgresql.org/docs/current/sql-create-access-method.html
+    """
+
+    type = "create_access_method_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        "ACCESS",
+        "METHOD",
+        Ref("ObjectReferenceSegment"),
+        Indent,
+        "TYPE",
+        OneOf("TABLE", "INDEX"),
+        "HANDLER",
+        Ref("FunctionNameSegment"),
+        Dedent,
+    )
+
+
+class DropAccessMethodStatementSegment(BaseSegment):
+    """A `DROP ACCESS METHOD` statement.
+
+    https://www.postgresql.org/docs/current/sql-drop-access-method.html
+    """
+
+    type = "drop_access_method_statement"
+    match_grammar = Sequence(
+        "DROP",
+        "ACCESS",
+        "METHOD",
+        Ref("IfExistsGrammar", optional=True),
+        # The synopsis shows one name, but PostgreSQL also accepts a list:
+        # `DROP ACCESS METHOD a, b` drops both.
+        Delimited(Ref("ObjectReferenceSegment")),
+        Ref("DropBehaviorGrammar", optional=True),
     )
 
 
@@ -7236,20 +9372,11 @@ class AlterForeignTableActionSegment(AlterTableActionSegment):
             Sequence(
                 Sequence(
                     "ALTER",
-                    Ref("COLUMN", optional=True),
+                    Ref.keyword("COLUMN", optional=True),
                     Ref("ColumnReferenceSegment"),
                     optional=True,
                 ),
-                "OPTIONS",
-                Bracketed(
-                    Delimited(
-                        Sequence(
-                            OneOf("ADD", "SET", "DROP", optional=True),
-                            Ref("SingleIdentifierGrammar"),
-                            Ref("QuotedLiteralSegment", optional=True),
-                        )
-                    )
-                ),
+                Ref("AlterOptionsGrammar"),
             )
         ]
     )
@@ -7305,23 +9432,88 @@ class DeallocateStatementSegment(BaseSegment):
     )
 
 
-class TypedArrayLiteralSegment(ansi.TypedArrayLiteralSegment):
-    """An array literal segment."""
+class DeclareStatementSegment(BaseSegment):
+    """A `DECLARE` statement, which defines a cursor.
 
-    type = "typed_array_literal"
-    match_grammar = ansi.TypedArrayLiteralSegment.match_grammar.copy(
-        insert=[
-            Sequence(
-                Ref.keyword("VARIADIC"),
-                Sequence(
-                    Ref("NakedIdentifierSegment"),
-                    Ref("WalrusOperatorSegment"),
-                    optional=True,
-                ),
-                optional=True,
-            )
-        ],
-        before=Ref("ArrayTypeSegment"),
+    https://www.postgresql.org/docs/current/sql-declare.html
+    """
+
+    type = "declare_statement"
+    match_grammar = Sequence(
+        "DECLARE",
+        Ref("ObjectReferenceSegment"),
+        # PostgreSQL accepts these options in any order.
+        AnySetOf(
+            "BINARY",
+            OneOf("ASENSITIVE", "INSENSITIVE"),
+            Sequence(Ref.keyword("NO", optional=True), "SCROLL"),
+        ),
+        "CURSOR",
+        Sequence(OneOf("WITH", "WITHOUT"), "HOLD", optional=True),
+        "FOR",
+        Ref("CursorQueryGrammar"),
+    )
+
+
+class CursorDirectionSegment(BaseSegment):
+    """The direction of a `FETCH` or `MOVE` statement.
+
+    https://www.postgresql.org/docs/current/sql-fetch.html
+    """
+
+    type = "cursor_direction"
+
+    # A possibly-signed integer constant
+    _count = Sequence(
+        Ref("SignedSegmentGrammar", optional=True),
+        Ref("NumericLiteralSegment"),
+    )
+
+    match_grammar = OneOf(
+        "NEXT",
+        "PRIOR",
+        "FIRST",
+        "LAST",
+        Sequence(OneOf("ABSOLUTE", "RELATIVE"), _count),
+        _count,
+        "ALL",
+        Sequence(
+            OneOf("FORWARD", "BACKWARD"),
+            OneOf(_count, "ALL", optional=True),
+        ),
+    )
+
+
+class FetchStatementSegment(BaseSegment):
+    """A `FETCH` statement, which reads rows from a cursor.
+
+    https://www.postgresql.org/docs/current/sql-fetch.html
+    """
+
+    type = "fetch_statement"
+    match_grammar = Sequence("FETCH", Ref("CursorFetchArgumentsGrammar"))
+
+
+class MoveStatementSegment(BaseSegment):
+    """A `MOVE` statement, which repositions a cursor.
+
+    https://www.postgresql.org/docs/current/sql-move.html
+    """
+
+    type = "move_statement"
+    match_grammar = Sequence("MOVE", Ref("CursorFetchArgumentsGrammar"))
+
+
+class CloseStatementSegment(BaseSegment):
+    """A `CLOSE` statement, which closes a cursor.
+
+    https://www.postgresql.org/docs/current/sql-close.html
+    """
+
+    type = "close_statement"
+    match_grammar = Sequence(
+        "CLOSE",
+        OneOf(Ref("ObjectReferenceSegment"), "ALL"),
     )
 
 
@@ -7373,7 +9565,56 @@ class ColumnDefinitionSegment(ansi.ColumnDefinitionSegment):
                 "COLLATE",
                 Ref("CollationReferenceSegment"),
             ),
+            # Column STORAGE (PostgreSQL 16+) and COMPRESSION (PostgreSQL 14+).
+            # https://www.postgresql.org/docs/17/sql-createtable.html
+            Sequence("STORAGE", Ref("ColumnStorageModeGrammar")),
+            Sequence("COMPRESSION", Ref("ParameterNameSegment")),
         ),
+    )
+
+
+class MergeMatchSegment(ansi.MergeMatchSegment):
+    """Contains PostgreSQL specific merge operations.
+
+    PostgreSQL 17 added a ``WHEN NOT MATCHED BY SOURCE`` clause (and made
+    ``BY TARGET`` an accepted synonym for the plain ``WHEN NOT MATCHED``) in
+    addition to the standard matched / not matched clauses.
+
+    https://www.postgresql.org/docs/17/sql-merge.html
+    """
+
+    match_grammar: Matchable = AnyNumberOf(
+        Ref("MergeMatchedClauseSegment"),
+        Ref("MergeNotMatchedClauseSegment"),
+        Ref("MergeNotMatchedBySourceClauseSegment"),
+        min_times=1,
+    )
+
+
+class MergeNotMatchedBySourceClauseSegment(BaseSegment):
+    """The ``WHEN NOT MATCHED BY SOURCE`` clause within a ``MERGE`` statement.
+
+    A ``NOT MATCHED BY SOURCE`` clause combines with an ``UPDATE``, ``DELETE`` or
+    ``DO NOTHING`` rather than an ``INSERT``, so it is closer to a matched clause
+    than to the standard not matched clause.
+    """
+
+    type = "merge_when_not_matched_by_source_clause"
+    match_grammar: Matchable = Sequence(
+        "WHEN",
+        "NOT",
+        "MATCHED",
+        "BY",
+        "SOURCE",
+        Sequence("AND", Ref("ExpressionSegment"), optional=True),
+        "THEN",
+        Indent,
+        OneOf(
+            Ref("MergeUpdateClauseSegment"),
+            Ref("MergeDeleteClauseSegment"),
+            Sequence("DO", "NOTHING"),
+        ),
+        Dedent,
     )
 
 
@@ -7398,4 +9639,47 @@ class FileSegment(BaseFileSegment):
             allow_gaps=True,
             allow_trailing=True,
         ),
+    )
+
+
+class MergeStatementSegment(ansi.MergeStatementSegment):
+    """A `MERGE` statement.
+
+    https://www.postgresql.org/docs/17/sql-merge.html
+
+    PostgreSQL 17 added a `RETURNING` clause to `MERGE`, matching the one
+    already supported on `INSERT`, `UPDATE` and `DELETE`. Output expressions
+    may use the `merge_action()` function to report which action produced a
+    given row.
+    """
+
+    match_grammar = (
+        ansi.MergeStatementSegment.match_grammar.copy(
+            insert=[Ref.keyword("ONLY", optional=True)],
+            at=1,
+        )
+        .copy(
+            insert=[Ref.keyword("ONLY", optional=True)],
+            at=6,
+        )
+        .copy(
+            insert=[
+                Sequence(
+                    "RETURNING",
+                    Ref("ReturningOldNewAliasesGrammar", optional=True),
+                    Indent,
+                    Delimited(
+                        OneOf(
+                            Ref("StarSegment"),
+                            Sequence(
+                                Ref("ExpressionSegment"),
+                                Ref("AliasExpressionSegment", optional=True),
+                            ),
+                        ),
+                    ),
+                    Dedent,
+                    optional=True,
+                ),
+            ],
+        )
     )

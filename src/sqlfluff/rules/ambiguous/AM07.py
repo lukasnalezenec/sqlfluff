@@ -33,7 +33,7 @@ class Rule_AM07(BaseRule):
     **Best practice**
 
     Always specify columns when writing set queries
-    and ensure that they all seleect same number of columns
+    and ensure that they all select same number of columns
 
     .. code-block:: sql
 
@@ -54,7 +54,26 @@ class Rule_AM07(BaseRule):
     name = "ambiguous.set_columns"
     aliases = ("L068",)
     groups: tuple[str, ...] = ("all", "ambiguous")
-    crawl_behaviour = SegmentSeekerCrawler({"set_expression"}, provide_raw_stack=True)
+    crawl_behaviour = SegmentSeekerCrawler({"set_expression"})
+
+    @staticmethod
+    def __count_excluded_columns(wildcard: WildcardInfo) -> Optional[int]:
+        """Count the columns a wildcard drops, e.g. ``* EXCEPT (a, b)``.
+
+        Returns ``None`` if the number of dropped columns can't be known.
+        """
+        excluded: set[str] = set()
+        for clause in wildcard.segment.recursive_crawl(
+            "select_except_clause", "select_exclude_clause", "wildcard_exclude"
+        ):
+            # The names are either bracketed or listed directly in the clause.
+            names = clause.get_child("bracketed") or clause
+            for name in names.get_children("column_reference", "identifier"):
+                excluded.add(name.raw_normalized().upper())
+        # The same name may be dropped from more than one of the tables.
+        if excluded and len(wildcard.tables) > 1:
+            return None
+        return len(excluded)
 
     def __resolve_wild_query(
         self,
@@ -75,6 +94,11 @@ class Rule_AM07(BaseRule):
         self.logger.debug("Resolving query of type %s", query.query_type)
         for s in query.selectables:
             self.logger.debug("   ...with selectable %r", s.selectable.raw)
+
+        # A set of only VALUES clauses or TABLE statements has no selectables,
+        # so we can't count its columns.
+        if not query.selectables:
+            return 0, False
 
         # if one of the source queries for a query within the set is a
         # set expression, just use the first query. If that first query isn't
@@ -126,11 +150,24 @@ class Rule_AM07(BaseRule):
                     resolved = resolved and _resolved
                     continue
 
+            # Locate the owner query holding the CTE in its scope so we can
+            # restore it after resolution, ensuring repeated references to the same
+            # CTE across multiple selectables in a set expression resolve properly.
+            owner: Optional[Query] = root_query
+            while owner and cte_name.upper() not in owner.ctes:
+                owner = owner.parent
+
             cte = root_query.lookup_cte(cte_name)
             if cte:
-                _cols, _resolved = self.__resolve_wild_query(cte)
-                num_cols += _cols
-                resolved = resolved and _resolved
+                try:
+                    _cols, _resolved = self.__resolve_wild_query(cte)
+                    num_cols += _cols
+                    resolved = resolved and _resolved
+                finally:
+                    if owner is not None:
+                        owner.ctes[cte_name.upper()] = cte
+                    else:  # pragma: no cover
+                        root_query.ctes[cte_name.upper()] = cte
             else:
                 # Unable to resolve
                 resolved = False
@@ -171,9 +208,11 @@ class Rule_AM07(BaseRule):
             _cols, _resolved = self.__resolve_selectable_wildcard(
                 wildcard, selectable, root_query
             )
-            resolved = resolved and _resolved
-            # Add on the number of columns which the wildcard resolves to.
-            num_cols += _cols
+            excluded = self.__count_excluded_columns(wildcard)
+            resolved = resolved and _resolved and excluded is not None
+            # Add on the number of columns which the wildcard resolves to,
+            # less any which it explicitly drops.
+            num_cols += _cols - (excluded or 0)
 
         self.logger.debug(
             "%s N=%s: %r",

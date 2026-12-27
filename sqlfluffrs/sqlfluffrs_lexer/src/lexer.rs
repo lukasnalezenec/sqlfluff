@@ -1,13 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use log::debug;
 
+use sqlfluffrs_dialects::Dialect;
 use sqlfluffrs_types::{
     marker::PositionMarker,
-    matcher::{LexMatcher, LexMatcherConfig, LexedElement},
+    matcher::{BracketPairEntry, BracketPairSet, LexMatcher, LexMatcherConfig, LexedElement},
     slice::Slice,
     templater::{fileslice::TemplatedFileSlice, templatefile::TemplatedFile},
-    token::Token,
+    token::{python_repr, Token},
+    ClientCommandRules,
 };
 
 use hashbrown::{HashMap, HashSet};
@@ -20,6 +22,11 @@ use std::{
 use uuid::Uuid;
 
 use itertools::multipeek;
+
+mod client_script;
+use client_script::ClientScriptLexer;
+#[cfg(feature = "python")]
+mod python_materialize;
 
 pub struct BlockTracker {
     stack: Vec<Uuid>,
@@ -217,32 +224,123 @@ impl SQLLexError {
     }
 }
 
+/// The universal ASCII bracket pairs every dialect has (round/square/curly),
+/// used unless a dialect-specific set is supplied via [`Lexer::with_bracket_pairs`].
+/// PYTHON PARITY: matches `Dialect`'s base `bracket_pairs` set (dialect_ansi.py)
+/// before any dialect-specific additions. `persists` is whether the matched
+/// span is kept as a structured `BracketedSegment` node vs flattened inline.
+const DEFAULT_BRACKET_PAIRS: &[BracketPairEntry] = &[
+    BracketPairEntry {
+        open: "(",
+        close: ")",
+        start_type: "start_bracket",
+        end_type: "end_bracket",
+        persists: true,
+    },
+    BracketPairEntry {
+        open: "[",
+        close: "]",
+        start_type: "start_square_bracket",
+        end_type: "end_square_bracket",
+        persists: false,
+    },
+    BracketPairEntry {
+        open: "{",
+        close: "}",
+        start_type: "start_curly_bracket",
+        end_type: "end_curly_bracket",
+        persists: false,
+    },
+];
+
 #[derive(Clone)]
 pub struct Lexer {
     last_resort_lexer: LexMatcher,
     matchers: Vec<LexMatcher>,
+    bracket_pairs: BracketPairSet,
+    /// Set for a dialect whose scripts run through a command-line client,
+    /// which is then lexed with the client's state (see `client_script`).
+    client_commands: Option<&'static ClientCommandRules>,
 }
+
+static DEFAULT_LAST_RESORT_LEXER: LazyLock<LexMatcher> = LazyLock::new(|| {
+    LexMatcher::regex_lexer(
+        // dialect,
+        "<unlexable>",
+        r#"[^\t\n\ ]*"#,
+        Token::unlexable_token,
+        None,
+        |_| true,
+        LexMatcherConfig::default(),
+    )
+});
+
+static DIALECT_LEXERS: LazyLock<RwLock<HashMap<Dialect, Arc<Lexer>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 impl Lexer {
     pub fn new(last_resort_lexer: Option<LexMatcher>, matchers: Vec<LexMatcher>) -> Self {
-        let last_resort_lexer = last_resort_lexer.unwrap_or_else(|| {
-            LexMatcher::regex_lexer(
-                // dialect,
-                "<unlexable>",
-                r#"[^\t\n\ ]*"#,
-                Token::unlexable_token,
-                None,
-                |_| true,
-                LexMatcherConfig::default(),
-            )
-        });
+        let last_resort_lexer =
+            last_resort_lexer.unwrap_or_else(|| DEFAULT_LAST_RESORT_LEXER.clone());
         Self {
             last_resort_lexer,
             matchers,
+            bracket_pairs: BracketPairSet(DEFAULT_BRACKET_PAIRS.to_vec()),
+            client_commands: None,
         }
     }
 
+    /// The lexer for a dialect: its matchers, its bracket pairs, and its
+    /// client command rules if it has any.
+    #[must_use]
+    pub fn for_dialect(dialect: Dialect) -> Self {
+        Self::new(None, dialect.get_lexers().clone())
+            .with_bracket_pairs(dialect.get_bracket_pairs().clone())
+            .with_client_commands(dialect.get_client_commands())
+    }
+
+    /// Return a process-wide cached `Arc<Lexer>` for `dialect`, avoiding
+    /// per-file cloning of the dialect matcher table.
+    #[must_use]
+    pub fn cached_for_dialect(dialect: Dialect) -> Arc<Self> {
+        if let Some(cached) = DIALECT_LEXERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dialect)
+            .cloned()
+        {
+            return cached;
+        }
+        let mut cache = DIALECT_LEXERS.write().unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(dialect)
+            .or_insert_with(|| Arc::new(Self::for_dialect(dialect)))
+            .clone()
+    }
+
+    /// Override the bracket-pairs set used for `matching_bracket_idx`
+    /// pre-computation, e.g. with a dialect's full `bracket_pairs` set
+    /// (round/square/curly plus any dialect-specific additions).
+    pub fn with_bracket_pairs(mut self, bracket_pairs: BracketPairSet) -> Self {
+        self.bracket_pairs = bracket_pairs;
+        self
+    }
+
+    /// Lex with a command-line client's state, for scripts the client runs.
+    #[must_use]
+    pub fn with_client_commands(
+        mut self,
+        client_commands: Option<&'static ClientCommandRules>,
+    ) -> Self {
+        self.client_commands = client_commands;
+        self
+    }
+
     pub fn lex_string<'a>(&'a self, mut input: &'a str) -> Vec<LexedElement<'a>> {
+        if let Some(rules) = self.client_commands {
+            return ClientScriptLexer::new(self, rules, input).lex();
+        }
+
         let mut element_buffer = Vec::with_capacity(input.len());
 
         while !input.is_empty() {
@@ -359,70 +457,18 @@ impl Lexer {
             self.elements_to_tokens(&templated_buffer, &template, template_blocks_indent);
 
         // OPTIMIZATION: Pre-compute bracket pairs for O(1) lookup during parsing
-        Self::compute_bracket_pairs(&mut tokens);
+        self.compute_bracket_pairs(&mut tokens);
 
         let violations = Lexer::violations_from_tokens(&tokens);
         (tokens, violations)
     }
 
-    /// Pre-compute matching bracket indices for all bracket tokens.
-    /// This allows O(1) bracket lookup during parsing instead of O(n) scanning.
-    fn compute_bracket_pairs(tokens: &mut [Token]) {
-        // Stack to track opening brackets: (index, bracket_char)
-        let mut bracket_stack: Vec<(usize, char)> = Vec::new();
-
-        for idx in 0..tokens.len() {
-            // Only code tokens can be brackets. Skipping non-code tokens (notably
-            // comments) prevents bracket characters inside a block/inline comment -
-            // e.g. `min(` / `)` - from being paired with real brackets in the SQL.
-            if !tokens[idx].is_code() {
-                continue;
-            }
-
-            let raw = tokens[idx].raw();
-
-            // Check if this is an opening bracket
-            if let Some(open_char) = match raw {
-                "(" => Some('('),
-                "[" => Some('['),
-                "{" => Some('{'),
-                _ => None,
-            } {
-                bracket_stack.push((idx, open_char));
-            }
-            // Check if this is a closing bracket
-            else if let Some(expected_open) = match raw {
-                ")" => Some('('),
-                "]" => Some('['),
-                "}" => Some('{'),
-                _ => None,
-            } {
-                // Only the most-recently-opened bracket (the top of the stack)
-                // may be closed next, per LIFO nesting discipline. This matches
-                // Python's resolve_bracket (match_algorithms.py), which recurses
-                // into a freshly-opened bracket and only returns once that
-                // specific bracket is resolved.
-                if let Some(&(open_idx, top_char)) = bracket_stack.last() {
-                    if top_char == expected_open {
-                        bracket_stack.pop();
-                        // Set bidirectional pointers
-                        tokens[open_idx].matching_bracket_idx = Some(idx);
-                        tokens[idx].matching_bracket_idx = Some(open_idx);
-                    } else {
-                        // A type mismatch (e.g. `a[(1]`) is what Python's
-                        // resolve_bracket raises on, unwinding through every
-                        // enclosing bracket's own call. Clear the whole stack
-                        // to match that: every bracket still open at this
-                        // point stays unresolved, so none of them can later
-                        // pair with a closer that follows.
-                        bracket_stack.clear();
-                    }
-                }
-                // If the stack is empty, there's no open bracket at all -
-                // leave as None (syntax error).
-            }
-        }
-        // Any remaining opening brackets on the stack are unmatched - leave as None
+    /// Pre-compute matching bracket indices for all bracket tokens, for O(1)
+    /// lookup during parsing instead of O(n) scanning. Bracket identity is by
+    /// raw text against `self.bracket_pairs` (a dialect's full set - see
+    /// `Dialect::get_bracket_pairs` - not a hardcoded ASCII trio).
+    fn compute_bracket_pairs(&self, tokens: &mut [Token]) {
+        self.bracket_pairs.compute_matching_indices(tokens);
     }
 
     fn violations_from_tokens(tokens: &[Token]) -> Vec<SQLLexError> {
@@ -433,7 +479,7 @@ impl Lexer {
                 SQLLexError::new(
                     Some(format!(
                         "Unable to lex characters: {}",
-                        python_repr_str(&truncate_like_python(token.raw()))
+                        python_repr(&truncate_like_python(token.raw()))
                     )),
                     token.pos_marker.clone(),
                     None,
@@ -453,57 +499,8 @@ impl Lexer {
 /// so multi-byte characters truncate the same way Python's `len` and
 /// slicing do.
 fn truncate_like_python(raw: &str) -> String {
-    if raw.chars().count() > 9 {
-        let mut truncated: String = raw.chars().take(10).collect();
-        truncated.push_str("...");
-        truncated
-    } else {
-        raw.to_string()
-    }
-}
-
-/// Quotes and escapes a string the way Python's `repr()` would, so the
-/// `SQLLexError` description (`"Unable to lex characters:
-/// {!r}".format(...)` in lexer.py's `violations_from_segments`) reads the
-/// same from both lexers even when the unlexable text carries control
-/// characters.
-///
-/// Escapes ASCII/C1 control characters and non-space Unicode whitespace,
-/// which covers the punctuation and symbols that typically show up in
-/// unlexable input. Format (Cf), private-use (Co), and unassigned (Cn)
-/// codepoints are printed as-is for now; extend the match below if
-/// real-world input needs them escaped too.
-fn python_repr_str(s: &str) -> String {
-    let use_double_quotes = s.contains('\'') && !s.contains('"');
-    let quote_char = if use_double_quotes { '"' } else { '\'' };
-
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote_char);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote_char => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() || (c.is_whitespace() && c != ' ') => {
-                let cp = c as u32;
-                if cp <= 0xff {
-                    out.push_str(&format!("\\x{cp:02x}"));
-                } else if cp <= 0xffff {
-                    out.push_str(&format!("\\u{cp:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{cp:08x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote_char);
-    out
+    // lexer.py keeps 10 codepoints once the raw is longer than 9.
+    sqlfluffrs_types::string::ellipsize(raw, 10, 9)
 }
 
 fn iter_tokens(
@@ -840,6 +837,7 @@ pub enum LexInput {
 #[cfg(feature = "python")]
 pub mod python {
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use super::{LexInput, Lexer, SQLLexError};
     use pyo3::{
@@ -980,7 +978,7 @@ pub mod python {
     #[pyclass(name = "RsLexer", subclass, module = "sqlfluffrs", from_py_object)]
     #[repr(transparent)]
     #[derive(Clone)]
-    pub struct PyLexer(pub Lexer);
+    pub struct PyLexer(pub Arc<Lexer>);
 
     #[pymethods]
     impl PyLexer {
@@ -1000,7 +998,7 @@ pub mod python {
                 panic!("Lexer does not support setting both `config` and `dialect`.")
             }
             let dialect = cfg_dialect.unwrap_or_else(|| in_dialect.expect("Dialect not defined"));
-            Self(Lexer::new(None, dialect.get_lexers().to_vec()))
+            Self(Lexer::cached_for_dialect(dialect))
         }
 
         #[pyo3(signature = (input, template_blocks_indent = true))]
@@ -1026,6 +1024,27 @@ pub mod python {
 
             let obj = (token_tuple, violation_list);
             obj.into_pyobject(py)
+        }
+
+        #[staticmethod]
+        pub fn tokens_to_segments<'py>(
+            py: Python<'py>,
+            tokens: &Bound<'py, PyAny>,
+            py_template: &Bound<'py, PyAny>,
+            segment_type_entries: &Bound<'py, PyDict>,
+            default_raw_cls: &Bound<'py, PyAny>,
+            pos_marker_cls: &Bound<'py, PyAny>,
+            obj_new: &Bound<'py, PyAny>,
+        ) -> PyResult<Py<PyTuple>> {
+            super::python_materialize::tokens_to_segments_impl(
+                py,
+                tokens,
+                py_template,
+                segment_type_entries,
+                default_raw_cls,
+                pos_marker_cls,
+                obj_new,
+            )
         }
     }
 }

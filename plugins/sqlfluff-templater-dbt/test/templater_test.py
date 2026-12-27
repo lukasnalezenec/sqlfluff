@@ -211,6 +211,75 @@ def _run_templater_and_verify_result(
     assert not lexing_violations
 
 
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("", ""),
+        ("\n", "\n"),
+        ("  \n", "  \n"),
+        ("{{ '' }}", ""),
+        ("{{ config(materialized='table') }}", ""),
+        ("{% if false %}select 1{% endif %}", ""),
+        ("{{ '' -}}\n", ""),
+        ("{# empty model -#}\n", ""),
+        ("select 1\n", "select 1\n"),
+        ("select {{ 1 }} -- -}}\n", "select 1 -- -}}\n"),
+        ("select {{ 1 }} -- -#}\n", "select 1 -- -#}\n"),
+        ("select {{ 1 }} -- -%}\n", "select 1 -- -%}\n"),
+        ("select {{ 1 -}}\n", "select 1"),
+        ("select 1 {# comment -#}\n", "select 1 "),
+        ("{% if true %}select 1{% endif -%}\n", "select 1"),
+        ("{% raw %}select 1{% endraw -%}\n", "select 1"),
+    ],
+)
+@mock.patch("dbt.adapters.postgres.impl.PostgresAdapter.set_relations_cache")
+def test__templater_dbt_empty_output(
+    _set_relations_cache, project_dir, dbt_templater, dbt_fluff_config, source, expected
+):
+    """Empty models and templates may successfully compile to an empty string."""
+    path = Path(project_dir) / "models/my_new_project/empty_model.sql"
+    path.write_text(source)
+    config = FluffConfig(configs=dbt_fluff_config)
+    try:
+        templated_file, violations = dbt_templater.process(
+            in_str=source, fname=str(path), config=config
+        )
+    finally:
+        path.unlink()
+
+    assert not violations
+    assert templated_file.source_str == source
+    assert templated_file.templated_str == expected
+    _, lexing_violations = Lexer(config=config).lex(templated_file)
+    assert not lexing_violations
+
+
+@pytest.mark.parametrize("source", ["", "select 1\n"])
+@mock.patch("dbt.adapters.postgres.impl.PostgresAdapter.set_relations_cache")
+def test__templater_dbt_missing_compiled_output(
+    _set_relations_cache, project_dir, dbt_templater, dbt_fluff_config, source
+):
+    """A missing compilation result remains an error, even for an empty source."""
+    from dbt.compilation import Compiler
+
+    path = Path(project_dir) / "models/my_new_project/missing_compilation.sql"
+    path.write_text(source)
+    config = FluffConfig(configs=dbt_fluff_config)
+    compile_node = Compiler.compile_node
+
+    def missing_compiled_output(*args, **kwargs):
+        node = compile_node(*args, **kwargs)
+        node.compiled_code = None
+        return node
+
+    try:
+        with mock.patch.object(Compiler, "compile_node", new=missing_compiled_output):
+            with pytest.raises(SQLTemplaterError, match="compilation failed silently"):
+                dbt_templater.process(in_str=source, fname=str(path), config=config)
+    finally:
+        path.unlink()
+
+
 def _get_fixture_path(template_output_folder_path, fname):
     fixture_path: Path = template_output_folder_path / fname  # Default fixture location
     dbt_version_specific_fixture_folder = "dbt_utils_0.8.0"
@@ -485,7 +554,10 @@ def test__find_node_with_symlinked_local_package(tmp_path):
 @pytest.mark.parametrize(
     "fname",
     [
-        "use_var.sql",
+        # NOTE: `use_var.sql` is deliberately not in this list. It selects a
+        # wildcard from a literal table, so it carries a genuine AM04
+        # violation which has nothing to do with its templated WHERE clause.
+        # It is covered by the test below instead.
         "incremental.sql",
         "single_trailing_newline.sql",
         "ST06_test.sql",
@@ -517,6 +589,28 @@ def test__dbt_templated_models_do_not_raise_lint_error(
 
     violations = lnt.check_tuples()
     assert len(violations) == 0
+
+
+def test__dbt_lint_error_outside_templated_section_is_reported(
+    project_dir,
+    dbt_fluff_config,
+):
+    """Violations outside a model's templated sections are still reported.
+
+    `use_var.sql` selects a wildcard from a literal table, so AM04 applies to
+    it; only its WHERE clause is templated. AM04 used to anchor the violation
+    on the whole `select_statement`, which spans the `var()` call, so the
+    violation was found and then discarded as templated - any dbt model
+    selecting a wildcard was silently exempt from the rule.
+    https://github.com/sqlfluff/sqlfluff/issues/6032
+    """
+    linter = Linter(config=FluffConfig(configs=dbt_fluff_config))
+    lnt = linter.lint_path(
+        path=os.path.join(project_dir, "models/my_new_project/use_var.sql")
+    )
+    # Line 2, position 8 is the wildcard, which is literal - not the start of
+    # the select statement, which is not.
+    assert lnt.check_tuples() == [("AM04", 2, 8)]
 
 
 def _clean_path(glob_expression):

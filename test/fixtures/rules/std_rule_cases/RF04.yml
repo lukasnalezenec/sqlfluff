@@ -37,6 +37,43 @@ test_fail_keyword_as_identifier_column_alias_config:
       references.keywords:
         unquoted_identifiers_policy: column_aliases
 
+test_fail_keyword_as_column_alias_in_derived_table_config:
+  # A column alias belonging to a derived table's own SELECT is still a
+  # column alias, even though it sits underneath the outer FROM clause.
+  fail_str: SELECT * FROM (SELECT 1 AS date) x
+  configs:
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: column_aliases
+
+test_pass_keyword_as_column_alias_in_derived_table_table_aliases_config:
+  # Under table_aliases the column alias above must NOT be flagged - it is
+  # not a table alias.
+  pass_str: SELECT * FROM (SELECT 1 AS date) x
+  configs:
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: table_aliases
+
+test_fail_keyword_as_derived_table_alias_table_aliases_config:
+  # Here the keyword is the derived table's OWN alias, sitting directly in
+  # the outer from_clause - a genuine table alias, unlike the column-alias
+  # cases above.
+  fail_str: SELECT * FROM (SELECT 1) AS date
+  configs:
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: table_aliases
+
+test_pass_keyword_as_derived_table_alias_column_aliases_config:
+  # Under column_aliases the derived table's own alias above must NOT be
+  # flagged - it is not a column alias.
+  pass_str: SELECT * FROM (SELECT 1) AS date
+  configs:
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: column_aliases
+
 test_pass_valid_quoted_identifier:
   pass_str: CREATE TABLE [artist]([artist_name] TEXT)
   configs:
@@ -156,3 +193,104 @@ test_fail_keyword_as_column_name_postgres:
   configs:
     core:
       dialect: postgres
+
+# --- MySQL/MariaDB charset & collation names are not user identifiers ---
+# With unquoted_identifiers_policy=all, charset/collation names that happen to be
+# keywords (e.g. `ascii`) must not be flagged: they are matched as dedicated
+# character_set / keyword segments, not naked identifiers.
+
+test_pass_mysql_column_charset_keyword_name:
+  pass_str: CREATE TABLE t (col1 TEXT CHARACTER SET ascii COLLATE ascii_bin)
+  configs:
+    core:
+      dialect: mysql
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+test_pass_mysql_alter_convert_charset_keyword_name:
+  pass_str: ALTER TABLE t CONVERT TO CHARACTER SET ascii
+  configs:
+    core:
+      dialect: mysql
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+test_pass_mysql_alter_default_charset_keyword_name:
+  pass_str: ALTER TABLE t DEFAULT CHARACTER SET ascii
+  configs:
+    core:
+      dialect: mysql
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+test_pass_mariadb_column_charset_keyword_name:
+  pass_str: CREATE TABLE t (col1 TEXT CHARACTER SET ascii COLLATE ascii_bin)
+  configs:
+    core:
+      dialect: mariadb
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+# Guard: a real keyword used as a column name must still be flagged, i.e. the
+# charset fix did not broaden the rule away from genuine misuse.
+test_fail_mysql_keyword_column_name_still_flagged:
+  fail_str: CREATE TABLE t (ascii TEXT)
+  configs:
+    core:
+      dialect: mysql
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+test_pass_postgres_provider_column_name:
+  # `provider` is not a PostgreSQL keyword. It's an option name in
+  # `CREATE COLLATION`, which is why it used to be listed as one, and that
+  # made RF04 flag it as an identifier. See #7823.
+  pass_str: CREATE TABLE test (provider TEXT NOT NULL)
+  configs:
+    core:
+      dialect: postgres
+
+test_fail_postgres_keyword_column_name_still_flagged:
+  # Guard: a real PostgreSQL keyword used as a column name is still flagged.
+  fail_str: CREATE TABLE test (user TEXT NOT NULL)
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_postgres_collation_words_as_columns:
+  # These are collation option values/names, not PostgreSQL keywords.
+  pass_str: SELECT icu, libc, deterministic FROM test
+  configs:
+    core:
+      dialect: postgres
+    rules:
+      references.keywords:
+        unquoted_identifiers_policy: all
+
+test_pass_postgres_collation_words_as_column_definitions:
+  # `icu` and `libc` are values for the locale provider, not PostgreSQL
+  # keywords, so they're fine as column names under the default policy too.
+  pass_str: CREATE TABLE t (icu text, libc text)
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_postgres_database_option_values_as_column_definitions:
+  # These CREATE DATABASE option values are not PostgreSQL keywords.
+  pass_str: CREATE TABLE t (builtin integer, file_copy text, wal_log integer)
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_clickhouse_format_names_as_aliases:
+  # Format names are not ClickHouse keywords; the server looks them up after
+  # parsing.
+  pass_str: SELECT 1 AS tabseparated, 2 AS parquet, 3 AS jsoneachrow
+  configs:
+    core:
+      dialect: clickhouse

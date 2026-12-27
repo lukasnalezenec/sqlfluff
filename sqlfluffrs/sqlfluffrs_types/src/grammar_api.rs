@@ -5,7 +5,7 @@
 //! type-safe, iterator-based access patterns.
 
 use crate::grammar_inst::{GrammarId, GrammarInst, GrammarVariant};
-use crate::grammar_tables::{GrammarInstExt, GrammarTables};
+use crate::grammar_tables::{GrammarInstExt, GrammarTables, NO_REPEAT_LIMIT, NO_STRING};
 
 /// Context for grammar table access
 ///
@@ -48,15 +48,31 @@ impl<'a> GrammarContext<'a> {
     /// Format: "<Ref: 'RefName'>" for Ref
     /// Format: "VariantName" for others
     pub fn grammar_repr(&self, id: GrammarId) -> String {
+        // PYTHON PARITY: BaseGrammar.__repr__ curtails each element repr to 40
+        // characters and the joined element list to 100
+        // (helpers/string.py curtail_string: `s[:n] + "..."` when longer).
+        // These reprs surface verbatim in user-visible UnparsableSegment
+        // "Expected:" messages, so the truncation must match byte-for-byte.
+        // curtail_string(s, n) keeps n and truncates past n.
+        fn curtail(s: String, n: usize) -> String {
+            crate::string::ellipsize(&s, n, n)
+        }
         if id == GrammarId::NONCODE {
             return "NONCODE".to_string();
         }
         let variant = self.variant(id);
         match variant {
             GrammarVariant::Ref => {
-                // For Ref, format as <Ref: 'RefName'>
+                // PYTHON PARITY: Ref.__repr__ (grammar/base.py) is
+                // `"<Ref: {}{}>".format(repr(self._ref), " [opt]" if
+                // self.is_optional() else "")`, so an optional Ref carries a
+                // trailing " [opt]". These reprs surface in "Expected:"
+                // unparsable messages and feed the 40/100-char curtailment, so
+                // the marker must be present (and only on Ref - container
+                // __repr__s do not append it).
                 let name = self.ref_name(id);
-                format!("<Ref: '{}'>", name)
+                let opt = if self.is_optional(id) { " [opt]" } else { "" };
+                format!("<Ref: '{}'{}>", name, opt)
             }
             GrammarVariant::Delimited => {
                 // For Delimited, Python only shows the element children (child 0), not the delimiter (child 1)
@@ -77,7 +93,15 @@ impl<'a> GrammarContext<'a> {
                 } else {
                     vec![self.grammar_repr(first_child)]
                 };
-                format!("<Delimited: [{}]>", child_reprs.join(", "))
+                let inner = curtail(
+                    child_reprs
+                        .into_iter()
+                        .map(|r| curtail(r, 40))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    100,
+                );
+                format!("<Delimited: [{}]>", inner)
             }
             GrammarVariant::Sequence
             | GrammarVariant::OneOf
@@ -89,9 +113,13 @@ impl<'a> GrammarContext<'a> {
                 let children: Vec<GrammarId> = self.children(id).collect();
                 let child_reprs: Vec<String> = children
                     .iter()
-                    .map(|&child_id| self.grammar_repr(child_id))
+                    .map(|&child_id| curtail(self.grammar_repr(child_id), 40))
                     .collect();
-                format!("<{}: [{}]>", variant_name, child_reprs.join(", "))
+                format!(
+                    "<{}: [{}]>",
+                    variant_name,
+                    curtail(child_reprs.join(", "), 100)
+                )
             }
             GrammarVariant::StringParser
             | GrammarVariant::TypedParser
@@ -142,6 +170,18 @@ impl<'a> GrammarContext<'a> {
         self.tables.get_children(inst)
     }
 
+    /// Like [`Self::children_slice`], but typed as `GrammarId`s - no per-call
+    /// `Vec` allocation. `GrammarId` is `#[repr(transparent)]` over `u32`,
+    /// so the cast is layout-safe.
+    #[inline]
+    pub fn children_ids_slice(&self, id: GrammarId) -> &'a [GrammarId] {
+        let inst = self.inst(id);
+        let ids: &'a [u32] = self.tables.get_children(inst);
+        // SAFETY: GrammarId is #[repr(transparent)] over u32, so &[u32] and
+        // &[GrammarId] have identical layout.
+        unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const GrammarId, ids.len()) }
+    }
+
     /// Get number of children
     #[inline]
     pub fn children_count(&self, id: GrammarId) -> usize {
@@ -157,7 +197,7 @@ impl<'a> GrammarContext<'a> {
 
     /// Get terminators as slice
     #[inline]
-    pub fn terminators_slice(&self, id: GrammarId) -> &[u32] {
+    pub fn terminators_slice(&self, id: GrammarId) -> &'a [u32] {
         let inst = self.inst(id);
         self.tables.get_terminators(inst)
     }
@@ -202,7 +242,7 @@ impl<'a> GrammarContext<'a> {
             return None;
         }
         let off = self.tables.segment_type_offsets[idx];
-        if off == 0xFFFFFFFF {
+        if off == NO_STRING {
             None
         } else {
             Some(self.tables.get_string(off))
@@ -217,7 +257,7 @@ impl<'a> GrammarContext<'a> {
             return None;
         }
         let off = self.tables.segment_class_offsets[idx];
-        if off == 0xFFFFFFFF {
+        if off == NO_STRING {
             None
         } else {
             Some(self.tables.get_string(off))
@@ -369,9 +409,9 @@ impl<'a> GrammarContext<'a> {
     pub fn max_times(&self, id: GrammarId) -> Option<usize> {
         let inst = self.inst(id);
         // max_times is stored in aux_data at index = first_child_idx
-        // If value is u32::MAX, it means None (unbounded)
+        // NO_REPEAT_LIMIT (`u32::MAX`) means None: no upper bound.
         let max_value = self.tables.get_aux(inst.first_child_idx);
-        if max_value == u32::MAX {
+        if max_value == NO_REPEAT_LIMIT {
             None
         } else {
             Some(max_value as usize)
@@ -493,7 +533,8 @@ impl<'a> GrammarContext<'a> {
 
     /// Get AnyNumberOf configuration from aux_data
     /// Returns: (min_times, max_times, max_times_per_element, has_exclude)
-    /// Note: max_times and max_times_per_element return None if 0xFFFFFFFF (unlimited)
+    /// Note: max_times and max_times_per_element return None if NO_REPEAT_LIMIT
+    /// (`u32::MAX`)
     #[inline]
     pub fn anynumberof_config(&self, id: GrammarId) -> (usize, Option<usize>, Option<usize>, bool) {
         let inst = self.inst(id);
@@ -505,13 +546,13 @@ impl<'a> GrammarContext<'a> {
         let max_per_element_raw = self.tables.aux_data[aux_offset + 2];
         let has_exclude = self.tables.aux_data[aux_offset + 3] != 0;
 
-        let max_times = if max_times_raw == 0xFFFFFFFF {
+        let max_times = if max_times_raw == NO_REPEAT_LIMIT {
             None
         } else {
             Some(max_times_raw as usize)
         };
 
-        let max_per_element = if max_per_element_raw == 0xFFFFFFFF {
+        let max_per_element = if max_per_element_raw == NO_REPEAT_LIMIT {
             None
         } else {
             Some(max_per_element_raw as usize)
@@ -533,7 +574,7 @@ impl<'a> GrammarContext<'a> {
         let max_times_raw = self.tables.aux_data[aux_offset + 1];
         let has_exclude = self.tables.aux_data[aux_offset + 2] != 0;
 
-        let max_times = if max_times_raw == 0xFFFFFFFF {
+        let max_times = if max_times_raw == NO_REPEAT_LIMIT {
             None
         } else {
             Some(max_times_raw as usize)
@@ -556,19 +597,15 @@ impl<'a> GrammarContext<'a> {
     /// Get element children (excludes exclude grammar if present)
     /// Returns iterator over element GrammarIds only
     #[inline]
-    pub fn element_children(&self, id: GrammarId) -> impl Iterator<Item = GrammarId> + 'a {
+    pub fn element_children(
+        &self,
+        id: GrammarId,
+    ) -> impl ExactSizeIterator<Item = GrammarId> + Clone + 'a {
         let inst = self.inst(id);
-        let start = inst.first_child_idx as usize;
-        let count = if inst.flags.has_exclude() {
-            // Exclude is last child, so element count is child_count - 1
-            inst.child_count - 1
-        } else {
-            inst.child_count
-        } as usize;
-
-        self.tables.child_ids[start..start + count]
-            .iter()
-            .map(|&id| GrammarId::new(id))
+        let all: &'a [u32] = self.tables.get_children(inst);
+        // Exclude is last child
+        let count = all.len() - usize::from(inst.flags.has_exclude());
+        all[..count].iter().map(|&id| GrammarId::new(id))
     }
 
     /// Access underlying tables (for advanced use)
@@ -667,7 +704,7 @@ pub mod patterns {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grammar_tables::SimpleHintData;
+    use crate::grammar_tables::{SimpleHintData, NO_SIMPLE_HINT};
 
     #[test]
     fn test_grammar_context() {
@@ -686,7 +723,7 @@ mod tests {
         static REGEX_PATTERNS: &[&str] = &[];
         static SIMPLE_HINTS: &[SimpleHintData] = &[];
         static HINT_STRING_INDICES: &[u32] = &[];
-        static SIMPLE_HINT_INDICES: &[u32] = &[0, 0, 0]; // One per instruction
+        static SIMPLE_HINT_INDICES: &[u32] = &[NO_SIMPLE_HINT, NO_SIMPLE_HINT, NO_SIMPLE_HINT]; // One per instruction
         static CASEFOLD_SPARSE: &[(u32, u8)] = &[];
         static TRIM_CHARS_SPARSE: &[(u32, u32, u8)] = &[];
         static TRIM_CHARS_DATA: &[u32] = &[];
@@ -741,7 +778,12 @@ mod tests {
         static REGEX_PATTERNS: &[&str] = &[];
         static SIMPLE_HINTS: &[SimpleHintData] = &[];
         static HINT_STRING_INDICES: &[u32] = &[];
-        static SIMPLE_HINT_INDICES: &[u32] = &[0, 0, 0, 0]; // One per instruction
+        static SIMPLE_HINT_INDICES: &[u32] = &[
+            NO_SIMPLE_HINT,
+            NO_SIMPLE_HINT,
+            NO_SIMPLE_HINT,
+            NO_SIMPLE_HINT,
+        ]; // One per instruction
         static CASEFOLD_SPARSE: &[(u32, u8)] = &[];
         static TRIM_CHARS_SPARSE: &[(u32, u32, u8)] = &[];
         static TRIM_CHARS_DATA: &[u32] = &[];

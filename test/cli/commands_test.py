@@ -32,7 +32,7 @@ from sqlfluff.cli.commands import (
     version,
 )
 from sqlfluff.core import FluffConfig, Linter
-from sqlfluff.core.config import clear_config_caches
+from sqlfluff.core.config import clear_config_caches, progress_bar_configuration
 from sqlfluff.core.helpers.file import get_encoding
 from sqlfluff.utils.testing.cli import invoke_assert_code
 
@@ -178,6 +178,28 @@ def test__cli__command_no_dialect_stdin_filename_inline_dialect(command):
     assert "Traceback (most recent call last)" not in result.stderr
 
 
+@pytest.mark.parametrize("command", [render, parse, lint, cli_format, fix])
+@pytest.mark.parametrize("inline_dialect", [False, True])
+def test__cli__command_file_inline_dialect(command, inline_dialect, tmp_path):
+    """File directives can provide a dialect, but a missing dialect still errors."""
+    sql_file = tmp_path / "inline_dialect.sql"
+    sql = "SELECT TOP (1) [name] FROM [users];\n"
+    if inline_dialect:
+        sql = "-- sqlfluff:dialect:tsql\n" + sql
+    sql_file.write_text(sql)
+
+    result = invoke_assert_code(
+        ret_code=0 if inline_dialect else 2,
+        args=[command, ["--ignore-local-config", str(sql_file)]],
+    )
+    if inline_dialect:
+        assert "User Error" not in result.stderr
+        assert "No dialect was specified" not in result.stderr
+    else:
+        assert "No dialect was specified" in result.stderr
+    assert "Traceback (most recent call last)" not in result.stderr
+
+
 def test__cli__command_parse_error_dialect_explicit_warning():
     """Check parsing error raises the right warning."""
     # For any parsing error there should be a non-zero exit code
@@ -258,6 +280,36 @@ def test__cli__command_extra_config_fail():
             "Extra config path 'test/fixtures/cli/extra_configs/.sqlfluffsdfdfdfsfd' "
             "does not exist."
         ),
+    )
+
+
+def test__cli__command_invalid_ini_config(tmp_path, monkeypatch):
+    """A malformed INI config is reported cleanly, not as a traceback.
+
+    https://github.com/sqlfluff/sqlfluff/issues/9067
+    """
+    (tmp_path / ".sqlfluff").write_text("[sqlfluff\ndialect = ansi\n")
+    (tmp_path / "in.sql").write_text("SELECT 1;\n")
+    monkeypatch.chdir(tmp_path)
+
+    invoke_assert_code(
+        ret_code=2,
+        args=[lint, ["in.sql"]],
+        assert_stdout_contains=(
+            "Error loading config: Failed to parse INI config file"
+        ),
+    )
+
+
+def test__cli__command_unknown_encoding(tmp_path, monkeypatch):
+    """An unknown ``--encoding`` is reported cleanly, not as a traceback."""
+    (tmp_path / "in.sql").write_text("SELECT 1;\n")
+    monkeypatch.chdir(tmp_path)
+
+    invoke_assert_code(
+        ret_code=2,
+        args=[lint, ["in.sql", "--dialect", "ansi", "--encoding", "not-a-codec"]],
+        assert_stdout_contains=("set an invalid value for `encoding`: 'not-a-codec'"),
     )
 
 
@@ -444,6 +496,34 @@ def test__cli__command_render_stdin():
         cli_input=sql,
         # Check we get back out the same file we input.
         assert_stdout_contains=sql,
+    )
+
+
+@pytest.mark.parametrize(
+    ("stdin_filename", "ret_code", "stdout"),
+    [
+        ("sub/foo.sql", 0, "SELECT 123"),
+        (None, 1, "Undefined jinja template variable: 'myvar'"),
+    ],
+)
+def test__cli__command_render_stdin_filename_config(
+    tmp_path, monkeypatch, stdin_filename, ret_code, stdout
+):
+    """Check render loads the Jinja context from the indicated stdin path."""
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    (subdir / ".sqlfluff").write_text(
+        "[sqlfluff:templater:jinja:context]\nmyvar = 123\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["--dialect=ansi", "-"]
+    if stdin_filename:
+        args.extend(["--stdin-filename", stdin_filename])
+    invoke_assert_code(
+        ret_code=ret_code,
+        args=[render, args],
+        cli_input="SELECT {{ myvar }}",
+        assert_stdout_contains=stdout,
     )
 
 
@@ -776,18 +856,6 @@ def test__cli__command_lint_parse(command):
             ),
             1,
         ),
-        # Test that setting --quiet with --verbose raises an error.
-        (
-            (
-                fix,
-                [
-                    "--quiet",
-                    "--verbose",
-                    "test/fixtures/cli/fail_many.sql",
-                ],
-            ),
-            2,
-        ),
         # Test machine format parse command with an unparsable file.
         (
             (
@@ -809,6 +877,388 @@ def test__cli__command_lint_parse(command):
 def test__cli__command_lint_parse_with_retcode(command, ret_code):
     """Check commands expecting a non-zero ret code."""
     invoke_assert_code(ret_code=ret_code, args=command)
+
+
+@pytest.mark.parametrize(
+    ("verbosity", "expected", "unexpected"),
+    [
+        (
+            "-v",
+            ["==== sqlfluff ====", "==== readout ====", "==== summary ===="],
+            ["== Raw Config:", "unclean rate", "LINTING"],
+        ),
+        (
+            "-vv",
+            [
+                "==== sqlfluff ====",
+                "== Raw Config:",
+                "==== readout ====",
+                "==== summary ====",
+                "unclean rate",
+                "LINTING",
+            ],
+            [],
+        ),
+    ],
+)
+def test__cli__lint_verbosity_thresholds(verbosity, expected, unexpected):
+    """Stacked verbosity should progressively enable detailed output."""
+    result = invoke_assert_code(
+        args=[
+            lint,
+            [
+                verbosity,
+                "--disable-progress-bar",
+                "test/fixtures/cli/passing_a.sql",
+            ],
+        ]
+    )
+    for text in expected:
+        assert text in result.stdout
+    for text in unexpected:
+        assert text not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "file_timings", "overall_timings"),
+    [
+        (["-v"], False, False),
+        (["-vv"], True, True),
+        (["--bench"], False, True),
+    ],
+)
+def test__cli__parse_verbosity_thresholds(args, file_timings, overall_timings):
+    """Parse timings should respect verbosity unless explicitly requested."""
+    result = invoke_assert_code(
+        args=[parse, [*args, "test/fixtures/cli/passing_a.sql"]]
+    )
+    assert ("==== timings ====" in result.stdout) is file_timings
+    assert ("==== overall timings ====" in result.stdout) is overall_timings
+
+
+def test__cli__verbose_machine_output_stays_serialized():
+    """Verbose logging should not contaminate machine-readable stdout."""
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            lint,
+            [
+                "-vvv",
+                "--format=json",
+                "--disable-progress-bar",
+                "test/fixtures/linter/indentation_error_simple.sql",
+            ],
+        ],
+    )
+    json.loads(result.stdout)
+    assert "==== sqlfluff ====" not in result.stdout
+    assert result.stderr
+
+
+@pytest.mark.parametrize(
+    "format", ["json", "yaml", "sarif", "gitlab", "github-annotation"]
+)
+def test__cli__lint_bench_keeps_machine_output_serialized(format):
+    """--bench must not append a timing table to a machine-readable payload.
+
+    The payload must still parse: an appended table would leave a valid document
+    followed by a second one, which every one of these formats would reject on
+    the consumer's side.
+    """
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            lint,
+            [
+                f"--format={format}",
+                "--bench",
+                "--disable-progress-bar",
+                "test/fixtures/cli/fail_many.sql",
+            ],
+        ],
+    )
+    assert "==== overall timings ====" not in result.stdout
+    payload = (
+        yaml.safe_load(result.stdout) if format == "yaml" else json.loads(result.stdout)
+    )
+    assert payload, f"the {format} payload must carry the run's violations"
+
+
+def test__cli__lint_bench_keeps_human_output():
+    """--bench still reports timings when the output is meant for a person."""
+    result = invoke_assert_code(
+        args=[
+            lint,
+            ["--bench", "--disable-progress-bar", "test/fixtures/cli/passing_a.sql"],
+        ],
+    )
+    assert "==== overall timings ====" in result.stdout
+
+
+@pytest.mark.parametrize("command", [lint, fix, cli_format])
+def test__cli__quiet_suppresses_success_output(command):
+    """The linting commands should be silent on success when quiet."""
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[
+            command,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "test/fixtures/cli/passing_a.sql",
+            ],
+        ],
+    )
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test__cli__lint_quiet_overrides_configured_verbosity():
+    """Quiet lint should suppress verbosity loaded from configuration."""
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[
+            lint,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "--config",
+                "test/fixtures/config/toml/pyproject.toml",
+                "test/fixtures/cli/passing_a.sql",
+            ],
+        ],
+    )
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "ret_code", "paths", "expected_codes"),
+    [
+        (
+            [],
+            1,
+            ["test/fixtures/linter/indentation_error_simple.sql"],
+            ["CP01", "LT02"],
+        ),
+        (
+            ["--nofail"],
+            0,
+            ["test/fixtures/linter/indentation_error_simple.sql"],
+            ["CP01", "LT02"],
+        ),
+        (
+            ["--processes", "2"],
+            1,
+            [
+                "test/fixtures/linter/indentation_error_simple.sql",
+                "test/fixtures/cli/fail_many.sql",
+            ],
+            ["CP01", "LT02", "TMP", "PRS"],
+        ),
+    ],
+)
+def test__cli__lint_quiet_preserves_rule_diagnostics(
+    extra_args, ret_code, paths, expected_codes
+):
+    """Quiet lint should report rule diagnostics without routine output."""
+    result = invoke_assert_code(
+        ret_code=ret_code,
+        args=[
+            lint,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                *extra_args,
+                *paths,
+            ],
+        ],
+    )
+    for code in expected_codes:
+        assert code in result.stdout
+    assert "All Finished" not in result.stdout
+
+
+def test__cli__lint_quiet_preserves_parse_diagnostics():
+    """Quiet lint should report templating and parsing diagnostics."""
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            lint,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "test/fixtures/cli/fail_many.sql",
+            ],
+        ],
+    )
+    assert "TMP" in result.stdout
+    assert "PRS" in result.stdout
+    assert "All Finished" not in result.stdout
+
+
+def test__cli__lint_quiet_preserves_warnings():
+    """Quiet lint should report warnings even when the command succeeds."""
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[
+            lint,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "test/fixtures/cli/warning_a.sql",
+            ],
+        ],
+    )
+    assert "LT01 | WARNING" in result.stdout
+    assert "All Finished" not in result.stdout
+
+
+def test__cli__lint_quiet_preserves_machine_output():
+    """Quiet lint should not alter machine-readable diagnostics."""
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            lint,
+            [
+                "--quiet",
+                "--format",
+                "json",
+                "--disable-progress-bar",
+                "test/fixtures/linter/indentation_error_simple.sql",
+            ],
+        ],
+    )
+    records = json.loads(result.stdout)
+    assert {violation["code"] for violation in records[0]["violations"]} == {
+        "CP01",
+        "LT02",
+    }
+
+
+@pytest.mark.parametrize("command", [fix, cli_format])
+def test__cli__quiet_preserves_unfixable_exit_code(command, tmp_path):
+    """Quiet fix and format should still fail for unfixable violations."""
+    test_file = tmp_path / "unfixable.sql"
+    shutil.copy(
+        "test/fixtures/linter/autofix/ansi/008_looping_rules_LT02_LT04_LT05/after.sql",
+        test_file,
+    )
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            command,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "--dialect=ansi",
+                str(test_file),
+            ],
+        ],
+    )
+    assert "unfixable linting violations found" in result.stdout
+    assert "All Finished" not in result.stdout
+
+
+def test__cli__fix_keeps_overlong_unrendered_macro(tmp_path):
+    """Fix the SELECT and report the macro which still exceeds the limit."""
+    test_file = tmp_path / "overlong_macro.sql"
+    macro = "{% macro m() %}" + "b" * 70 + "{% endmacro %}"
+    test_file.write_text(
+        macro + "SELECT a{% if false %}, " + "c" * 65 + "{% endif %} FROM t\n",
+        encoding="utf8",
+    )
+    args = ["--disable-progress-bar", "--dialect=ansi", "--rules=LT05", str(test_file)]
+    result = invoke_assert_code(ret_code=1, args=[fix, args])
+    assert "1 unfixable linting violations found" in result.stdout
+    assert test_file.read_text(encoding="utf8").splitlines()[0] == macro
+    result = invoke_assert_code(ret_code=1, args=[lint, args])
+    assert "Line is too long (99 > 80)." in result.stdout
+
+
+def test__cli__fix_resolves_line_with_patch_from_previous_line(tmp_path):
+    """A fix which starts on the previous line can still resolve the line."""
+    test_file = tmp_path / "cross_line_patch.sql"
+    test_file.write_text(
+        "select\n    a, b, c from tbl  -- trailing comment here"
+        "{% if false %} xxxxxxxxxxx{% endif %}\n",
+        encoding="utf8",
+    )
+    args = ["--disable-progress-bar", "--dialect=ansi", "--rules=LT05", str(test_file)]
+    result = invoke_assert_code(ret_code=0, args=[fix, args])
+    assert "unfixable" not in result.stdout
+    invoke_assert_code(ret_code=0, args=[lint, args])
+
+
+@pytest.mark.parametrize(
+    ("command", "extra_args", "cli_input", "expected"),
+    [
+        (fix, ["--rules=LT02"], " select * from t", "select * from t"),
+        (
+            cli_format,
+            [],
+            "   select    *    FRoM     t    ",
+            "select * from t\n",
+        ),
+    ],
+)
+def test__cli__quiet_preserves_formatted_stdin(
+    command, extra_args, cli_input, expected
+):
+    """Quiet fix and format should preserve formatted stdin output."""
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[
+            command,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "--dialect=ansi",
+                *extra_args,
+                "-",
+            ],
+        ],
+        cli_input=cli_input,
+    )
+    assert result.stdout == expected
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("command", [fix, cli_format])
+def test__cli__quiet_preserves_fix_parse_diagnostics(command):
+    """Quiet fix and format should preserve parse diagnostics."""
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            command,
+            [
+                "--quiet",
+                "--disable-progress-bar",
+                "test/fixtures/cli/fail_many.sql",
+            ],
+        ],
+    )
+    assert "TMP" in result.stderr
+    assert "PRS" in result.stderr
+    assert "All Finished" not in result.stdout
+
+
+@pytest.mark.parametrize("command", [lint, fix, cli_format])
+def test__cli__quiet_rejects_verbose(command):
+    """The linting commands should reject conflicting output options."""
+    invoke_assert_code(
+        ret_code=2,
+        args=[
+            command,
+            [
+                "--quiet",
+                "--verbose",
+                "test/fixtures/cli/passing_a.sql",
+            ],
+        ],
+        assert_stdout_contains=(
+            "ERROR: The --quiet flag can only be used if --verbose is not set."
+        ),
+    )
 
 
 def test__cli__command_lint_warning_explicit_file_ignored():
@@ -906,13 +1356,19 @@ def test__get_filtered_parse_violations_respects_warning_config_for_malformed_no
         (cli_format),
     ],
 )
-def test__cli__command_fix_skip_ignore_files(command):
+def test__cli__command_fix_skip_ignore_files(command, tmp_path):
     """Check "ignore file" is skipped when --disregard-sqlfluffignores flag is set."""
+    # Fix a copy: fixing writes a temporary file next to the fixed one, which
+    # tests listing the files of the fixture folder would find while they run.
+    fixture = tmp_path / "sqlfluffignore"
+    shutil.copytree("test/fixtures/linter/sqlfluffignore", fixture)
     runner = CliRunner()
     result = runner.invoke(
         command,
         [
-            "test/fixtures/linter/sqlfluffignore/path_b/query_c.sql",
+            str(fixture / "path_b" / "query_c.sql"),
+            "--dialect",
+            "ansi",
             "--disregard-sqlfluffignores",
             "-x",
             "_fix",
@@ -974,6 +1430,35 @@ def test__cli__command_lint_warning():
         "L:   4 | P:   9 | LT01 | WARNING: Expected single whitespace"
         in result.stdout.strip()
     )
+
+
+@pytest.mark.parametrize(
+    "invalid_config_line",
+    [
+        "large_file_skip_byte_limit = abc\n",
+        "large_file_skip_char_limit = abc\n",
+        "large_file_skip_byte_limit = \n",
+        "large_file_skip_char_limit = \n",
+        "large_file_skip_byte_limit = 1e999\n",
+        "large_file_skip_char_limit = 1e999\n",
+    ],
+)
+def test__cli__command_invalid_large_file_skip_limit(
+    tmp_path, monkeypatch, invalid_config_line
+):
+    """Invalid large-file skip limits are reported as user errors, not tracebacks.
+
+    https://github.com/sqlfluff/sqlfluff/issues/9069
+    """
+    (tmp_path / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\n" + invalid_config_line
+    )
+    (tmp_path / "in.sql").write_text("SELECT 1;\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = invoke_assert_code(ret_code=2, args=[lint, ["in.sql"]])
+    assert "User Error:" in result.stderr
+    assert "must be an integer" in result.stderr
 
 
 def test__cli__command_lint_warning_name_rule():
@@ -1038,6 +1523,36 @@ def test__cli__command_version():
 def test__cli__command_rules():
     """Check rules command for exceptions."""
     invoke_assert_code(args=[rules])
+
+
+@pytest.mark.parametrize("line_length", [60, 120, 999])
+def test__cli__command_rules_output_line_length(tmp_path, monkeypatch, line_length):
+    """The rules listing respects the configured output width."""
+    config_path = tmp_path / ".sqlfluff"
+    config_path.write_text(f"[sqlfluff]\noutput_line_length = {line_length}\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(rules, ["--nocolor"])
+    assert result.exit_code == 0
+    lines = [line.rstrip() for line in result.stdout.splitlines()]
+    assert max(map(len, lines)) <= line_length
+    description = (
+        "CV01: [convention.not_equal] Consistent usage of '!=' or '<>' "
+        'for "not equal to" operator.'
+    )
+    assert (description in lines) == (line_length >= len(description))
+
+
+@pytest.mark.parametrize("line_length", [-1, 0, 1, 6, 7])
+def test__cli__command_rules_small_output_line_length(
+    tmp_path, monkeypatch, line_length
+):
+    """A width smaller than the rule label must not crash the listing."""
+    config_path = tmp_path / ".sqlfluff"
+    config_path.write_text(f"[sqlfluff]\noutput_line_length = {line_length}\n")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(rules, ["--nocolor"])
+    assert result.exit_code == 0
+    assert "CV01:" in result.stdout
 
 
 def test__cli__command_dialects():
@@ -1342,6 +1857,89 @@ WHERE processdate ! 3
             )
     else:
         assert not os.path.isfile(fixed_path)
+
+
+@pytest.mark.parametrize("command", [fix, cli_format], ids=["fix", "format"])
+@pytest.mark.parametrize(
+    "config_suffix, cli_suffix, expected_suffix",
+    [
+        ("_fixed", None, "_fixed"),
+        ("0", None, "0"),
+        ("123", None, "123"),
+        ("_fixed", "_cli", "_cli"),
+        ("_fixed", "", ""),
+        (None, None, ""),
+    ],
+    ids=[
+        "config",
+        "config-numeric-zero",
+        "config-numeric-nonzero",
+        "cli-override",
+        "explicit-empty",
+        "default",
+    ],
+)
+def test_cli_fixed_suffix_configuration(
+    command, config_suffix, cli_suffix, expected_suffix, tmp_path, monkeypatch
+):
+    """A CLI suffix overrides config, including an explicitly empty suffix."""
+    source = tmp_path / "query.sql"
+    source_sql = "SELECT  a FROM t;\n"
+    source.write_text(source_sql)
+    config = "[sqlfluff]\ndialect = ansi\n"
+    if config_suffix is not None:
+        config += f"fixed_suffix = {config_suffix}\n"
+    (tmp_path / ".sqlfluff").write_text(config)
+    monkeypatch.chdir(tmp_path)
+
+    args = ["--disable-progress-bar"]
+    if command is fix:
+        args += ["--rules", "LT01"]
+    if cli_suffix is not None:
+        args += ["--fixed-suffix", cli_suffix]
+    invoke_assert_code(ret_code=0, args=[command, args + ["query.sql"]])
+
+    output = tmp_path / f"query{expected_suffix}.sql"
+    assert output.read_text() == "SELECT a FROM t;\n"
+    assert source.read_text() == (source_sql if expected_suffix else output.read_text())
+    assert sorted(path.name for path in tmp_path.glob("*.sql")) == (
+        ["query.sql"] if not expected_suffix else ["query.sql", output.name]
+    )
+
+
+def test_cli_fixed_suffix_check_confirmation(tmp_path, monkeypatch):
+    """Fix --check uses the configured suffix after confirmation."""
+    (tmp_path / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\nfixed_suffix = _fixed\n"
+    )
+    source = tmp_path / "query.sql"
+    source.write_text("SELECT  a FROM t;\n")
+    monkeypatch.chdir(tmp_path)
+
+    invoke_assert_code(
+        ret_code=0,
+        args=[fix, ["--rules", "LT01", "--check", "query.sql"]],
+        cli_input="y",
+    )
+    assert source.read_text() == "SELECT  a FROM t;\n"
+    assert (tmp_path / "query_fixed.sql").read_text() == "SELECT a FROM t;\n"
+
+
+@pytest.mark.parametrize("command", [fix, cli_format], ids=["fix", "format"])
+def test_cli_fixed_suffix_stdin(command, tmp_path, monkeypatch):
+    """Configured suffix does not change the stdin-to-stdout fix path."""
+    (tmp_path / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\nfixed_suffix = _fixed\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    args = ["--disable-progress-bar"]
+    if command is fix:
+        args += ["--rules", "LT01"]
+    result = invoke_assert_code(
+        ret_code=0, args=[command, args + ["-"]], cli_input="SELECT  a FROM t;\n"
+    )
+    assert result.stdout == "SELECT a FROM t;\n"
+    assert list(tmp_path.glob("*.sql")) == []
 
 
 @pytest.mark.parametrize(
@@ -1846,6 +2444,7 @@ def test__cli__command_lint_nocolor(
         "sarif",
         "github-annotation",
         "github-annotation-native",
+        "gitlab",
         "none",
     ],
 )
@@ -1923,6 +2522,10 @@ def test__cli__command_lint_serialize_multiple_files(serialize, write_file, tmp_
     elif serialize == "github-annotation":
         result = json.loads(result_payload)
         filepaths = {r["file"] for r in result}
+        assert len(filepaths) == 2
+    elif serialize == "gitlab":
+        result = json.loads(result_payload)
+        filepaths = {r["location"]["path"] for r in result}
         assert len(filepaths) == 2
     elif serialize == "github-annotation-native":
         result = result_payload.split("\n")
@@ -2091,6 +2694,12 @@ def test__cli__command_lint_serialize_github_annotation():
             "test/fixtures/linter/jinja_spacing.sql",
             (
                 "::group::{filename}\n"
+                # NOTE: AM04 is anchored on the wildcard, which is literal
+                # even though the table reference beside it is templated.
+                "::error title=SQLFluff,file={filename},"
+                "line=3,col=8,endLine=3,endColumn=9::AM04: "
+                "Query produces an unknown number of result columns. "
+                "[ambiguous.column_count]\n"
                 "::error title=SQLFluff,file={filename},"
                 "line=3,col=15,endLine=3,endColumn=22::JJ01: "
                 "Jinja tags should have a single whitespace on either "
@@ -2127,7 +2736,9 @@ def test__cli__command_lint_serialize_github_annotation_native(
     assert result.stdout == expected_output.format(filename=fpath_normalised)
 
 
-@pytest.mark.parametrize("serialize", ["github-annotation", "github-annotation-native"])
+@pytest.mark.parametrize(
+    "serialize", ["github-annotation", "github-annotation-native", "gitlab"]
+)
 def test__cli__command_lint_serialize_annotation_level_error_failure_equivalent(
     serialize,
 ):
@@ -2164,6 +2775,367 @@ def test__cli__command_lint_serialize_annotation_level_error_failure_equivalent(
     )
 
     assert result_error.stdout == result_failure.stdout
+
+
+def test__cli__command_lint_serialize_gitlab():
+    """Test format of gitlab Code Quality output."""
+    fpath = "test/fixtures/linter/identifier_capitalisation.sql"
+    result = invoke_assert_code(
+        args=[
+            lint,
+            (
+                fpath,
+                "--format",
+                "gitlab",
+                "--annotation-level",
+                "warning",
+                "--disable-progress-bar",
+            ),
+        ],
+        ret_code=1,
+    )
+    result = json.loads(result.stdout)
+    assert result == [
+        {
+            "check_name": "RF02",
+            "description": "RF02: Unqualified reference 'foo' found in select with more than one "
+            "referenced table/view.",
+            "severity": "major",
+            "fingerprint": "ea72c87b48f117121c9dc88494e7a28c",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 3,
+                        "column": 5,
+                    },
+                    "end": {
+                        "line": 3,
+                        "column": 8,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "LT02",
+            "description": "LT02: Expected indent of 8 spaces.",
+            "severity": "major",
+            "fingerprint": "2ff34290e123cd2433e5c99851980992",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 4,
+                        "column": 1,
+                    },
+                    "end": {
+                        "line": 4,
+                        "column": 5,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "AL02",
+            "description": "AL02: Implicit/explicit aliasing of columns.",
+            "severity": "major",
+            "fingerprint": "2b77945fc8b2c5d3b272ca15017e7494",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 4,
+                        "column": 5,
+                    },
+                    "end": {
+                        "line": 4,
+                        "column": 8,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "CP02",
+            "description": "CP02: Unquoted identifiers must be consistently lower case.",
+            "severity": "major",
+            "fingerprint": "0e3b951371f88c7eba5527dc8391ca23",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 4,
+                        "column": 5,
+                    },
+                    "end": {
+                        "line": 4,
+                        "column": 8,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "CP01",
+            "description": "CP01: Keywords must be consistently lower case.",
+            "severity": "info",
+            "fingerprint": "5edaf68d9dfa280f4391b61343e4a6e8",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 5,
+                        "column": 1,
+                    },
+                    "end": {
+                        "line": 5,
+                        "column": 5,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "CP02",
+            "description": "CP02: Unquoted identifiers must be consistently lower case.",
+            "severity": "major",
+            "fingerprint": "f65871bbe27ff3bad777629aa7a97b24",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 5,
+                        "column": 12,
+                    },
+                    "end": {
+                        "line": 5,
+                        "column": 16,
+                    },
+                },
+            },
+        },
+        {
+            "check_name": "CP02",
+            "description": "CP02: Unquoted identifiers must be consistently lower case.",
+            "severity": "major",
+            "fingerprint": "a7cbc8b53f1c7ca425770b9504d6752d",
+            "location": {
+                "path": "test/fixtures/linter/identifier_capitalisation.sql",
+                "positions": {
+                    "begin": {
+                        "line": 5,
+                        "column": 18,
+                    },
+                    "end": {
+                        "line": 5,
+                        "column": 22,
+                    },
+                },
+            },
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "path_kind", ["omitted", "dot", "relative", "dot-relative", "absolute", "file"]
+)
+@pytest.mark.parametrize("write_output", [False, True])
+def test__cli__command_lint_gitlab_relative_paths(
+    tmp_path, monkeypatch, path_kind, write_output
+):
+    """GitLab paths and fingerprints do not depend on the input path form."""
+    models = tmp_path / "models"
+    models.mkdir()
+    sql_file = models / "query.sql"
+    sql_file.write_text("SELECT  1;\n", encoding="utf8")
+    monkeypatch.chdir(tmp_path)
+    paths = {
+        "omitted": (),
+        "dot": (".",),
+        "relative": ("models",),
+        "dot-relative": ("./models",),
+        "absolute": (str(models),),
+        "file": (str(sql_file),),
+    }
+    options = (
+        "--ignore-local-config",
+        "--dialect",
+        "ansi",
+        "--rules",
+        "LT01",
+        "--format",
+        "gitlab",
+        "--disable-progress-bar",
+    )
+    reference = invoke_assert_code(args=[lint, ("models", *options)], ret_code=1)
+    output_options = ("--write-output", "report.json") if write_output else ()
+    result = invoke_assert_code(
+        args=[lint, (*paths[path_kind], *options, *output_options)], ret_code=1
+    )
+    output = (
+        (tmp_path / "report.json").read_text(encoding="utf8")
+        if write_output
+        else result.stdout
+    )
+    report = json.loads(output)
+    assert len(report) == 1
+    assert report[0]["location"]["path"] == "models/query.sql"
+    assert report == json.loads(reference.stdout)
+
+
+@pytest.mark.parametrize("write_output", [False, True])
+def test__cli__command_lint_gitlab_cross_drive_path(
+    tmp_path, monkeypatch, write_output
+):
+    """An unrelativizable path does not prevent reporting it or other files."""
+    cross_drive_file = tmp_path / "cross-drive.sql"
+    cross_drive_file.write_text("SELECT  1;\n", encoding="utf8")
+    (tmp_path / "same-drive.sql").write_text("SELECT  2;\n", encoding="utf8")
+    monkeypatch.chdir(tmp_path)
+    original_relpath = os.path.relpath
+
+    def cross_drive_relpath(path, *args, **kwargs):
+        if os.fspath(path) == str(cross_drive_file):
+            raise ValueError("path is on a different mount")
+        return original_relpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "relpath", cross_drive_relpath)
+    output_options = ("--write-output", "report.json") if write_output else ()
+    result = invoke_assert_code(
+        args=[
+            lint,
+            (
+                str(tmp_path),
+                "--ignore-local-config",
+                "--dialect",
+                "ansi",
+                "--rules",
+                "LT01",
+                "--format",
+                "gitlab",
+                "--disable-progress-bar",
+                *output_options,
+            ),
+        ],
+        ret_code=1,
+    )
+    output = (
+        (tmp_path / "report.json").read_text(encoding="utf8")
+        if write_output
+        else result.stdout
+    )
+    report = json.loads(output)
+    assert [finding["location"]["path"] for finding in report] == [
+        str(cross_drive_file).replace("\\", "/"),
+        "same-drive.sql",
+    ]
+    assert all(finding["check_name"] == "LT01" for finding in report)
+
+
+def test__cli__command_lint_gitlab_preserves_json_paths(tmp_path, monkeypatch):
+    """Other output formats retain their existing absolute file paths."""
+    sql_file = tmp_path / "query.sql"
+    sql_file.write_text("SELECT  1;\n", encoding="utf8")
+    monkeypatch.chdir(tmp_path)
+    result = invoke_assert_code(
+        args=[
+            lint,
+            (
+                str(sql_file),
+                "--ignore-local-config",
+                "--dialect",
+                "ansi",
+                "--rules",
+                "LT01",
+                "--format",
+                "json",
+                "--disable-progress-bar",
+            ),
+        ],
+        ret_code=1,
+    )
+    assert json.loads(result.stdout)[0]["filepath"] == str(sql_file)
+
+
+def test__cli__command_lint_serialize_gitlab_parse_error():
+    """Test gitlab Code Quality output for a failed parse."""
+    fpath = "test/fixtures/linter/parse_error.sql"
+    result = invoke_assert_code(
+        args=[
+            lint,
+            (
+                fpath,
+                "--format",
+                "gitlab",
+                "--annotation-level",
+                "warning",
+                "--disable-progress-bar",
+            ),
+        ],
+        ret_code=1,
+    )
+    result = json.loads(result.stdout)
+    assert result == [
+        {
+            "check_name": "PRS",
+            "description": "PRS: Line 1, Position 1: Found unparsable section: 'SELECT'. Expected: <Delimited: [<Ref: 'SelectClauseElementSegment'>]> after <WordSegment: ([L:  1, ...",
+            "severity": "major",
+            "fingerprint": "9319cfff6469f2165074d8033911e5b7",
+            "location": {
+                "path": "test/fixtures/linter/parse_error.sql",
+                "positions": {
+                    "begin": {
+                        "line": 1,
+                        "column": 1,
+                    },
+                    "end": {
+                        "line": 1,
+                        "column": 7,
+                    },
+                },
+            },
+        },
+    ]
+
+
+def test__cli__command_lint_templated_rule_exception(tmp_path, monkeypatch):
+    """A rule crash remains in JSON, fails lint, and does not stop other files."""
+    from sqlfluff.rules.capitalisation.CP01 import Rule_CP01
+
+    original_eval = Rule_CP01._eval
+
+    def fail_on_template(self, context):
+        if not context.segment.pos_marker.is_literal():
+            raise RuntimeError("rule failed")
+        return original_eval(self, context)
+
+    monkeypatch.setattr(Rule_CP01, "_eval", fail_on_template)
+    monkeypatch.setattr(Rule_CP01, "_eval_rust", lambda self, context: None)
+    (tmp_path / "a.sql").write_text("{{ 'select' }} 1\n", encoding="utf8")
+    (tmp_path / "b.sql").write_text("select 2\n", encoding="utf8")
+    result = invoke_assert_code(
+        args=[
+            lint,
+            (
+                str(tmp_path),
+                "--ignore-local-config",
+                "--dialect",
+                "ansi",
+                "--rules",
+                "CP01",
+                "--format",
+                "json",
+                "--processes",
+                "1",
+                "--disable-progress-bar",
+            ),
+        ],
+        ret_code=1,
+    )
+    records = json.loads(result.stdout)
+    assert len(records) == 2
+    assert records[0]["violations"][0]["description"].startswith(
+        "Unexpected exception: rule failed;"
+    )
+    assert records[0]["violations"][0]["code"] == "CP01"
+    assert records[1]["violations"] == []
 
 
 def test___main___help():
@@ -2332,6 +3304,22 @@ def test_cli_get_config_color_override():
     assert no_color_config.get("color") is False
 
 
+def test_cli_lint_quiet_disables_progress_bar():
+    """Quiet mode should disable progress output without another flag."""
+    previous_disable_progress_bar = progress_bar_configuration.disable_progress_bar
+    try:
+        progress_bar_configuration.disable_progress_bar = False
+        result = invoke_assert_code(
+            args=[lint, ["--quiet", "test/fixtures/linter/passing.sql"]]
+        )
+
+        assert progress_bar_configuration.disable_progress_bar is True
+        assert result.stdout == ""
+        assert result.stderr == ""
+    finally:
+        progress_bar_configuration.disable_progress_bar = previous_disable_progress_bar
+
+
 @patch(
     "sqlfluff.core.linter.linter.progress_bar_configuration",
     disable_progress_bar=False,
@@ -2481,7 +3469,7 @@ def test__cli__fix_multiple_errors_no_show_errors():
 def test__cli__fix_multiple_errors_quiet_force():
     """Test the fix --quiet option with --force."""
     invoke_assert_code(
-        ret_code=0,
+        ret_code=1,
         args=[
             fix,
             [
@@ -2502,7 +3490,7 @@ def test__cli__fix_multiple_errors_quiet_force():
 def test__cli__fix_multiple_errors_quiet_check():
     """Test the fix --quiet option without --force."""
     invoke_assert_code(
-        ret_code=0,
+        ret_code=1,
         args=[
             fix,
             [
@@ -2519,8 +3507,7 @@ def test__cli__fix_multiple_errors_quiet_check():
         assert_stdout_contains=(
             """2 fixable linting violations found
 Are you sure you wish to attempt to fix these? [Y/n] ...
-== [test/fixtures/linter/multiple_sql_errors.sql] FIXED
-All Finished"""
+== [test/fixtures/linter/multiple_sql_errors.sql] FIXED"""
         ),
     )
 
@@ -2553,9 +3540,14 @@ def test__cli__fix_multiple_errors_show_errors():
         "L:  45 | P:  17 | RF02 | Unqualified reference 'owner_type' found in "
         "select with more than" in result.stdout
     )
+    # With the joining space counted, this violation wraps onto a second line
+    # instead of overflowing the line limit by one character.
     assert (
         "L:  45 | P:  50 | RF02 | Unqualified reference 'app_key' found in "
-        "select with more than one" in result.stdout
+        "select with" in result.stdout
+    )
+    assert (
+        "                       | more than one referenced table/view." in result.stdout
     )
     assert (
         "L:  42 | P:  45 | RF02 | Unqualified reference 'owner_id' found in "
@@ -2663,6 +3655,65 @@ def test__cli__render_pass():
     )
 
 
+@pytest.mark.parametrize(
+    "command", [lint, fix, parse, render], ids=lambda cmd: cmd.name
+)
+def test__cli__large_file_skip_warn(tmp_path, monkeypatch, command):
+    """A directory can opt out of size warnings without disabling skips (#6574)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\nlarge_file_skip_byte_limit = 5\n"
+    )
+    subdir = tmp_path / "generated"
+    subdir.mkdir()
+    (subdir / ".sqlfluff").write_text("[sqlfluff]\nlarge_file_skip_warn = False\n")
+    for directory, expect_warning in ((tmp_path, True), (subdir, False)):
+        path = directory / "big.sql"
+        # Invalid Jinja makes all four commands fail if they process the file.
+        path.write_text("SELECT {{\n")
+        result = invoke_assert_code(ret_code=0, args=[command, [str(path)]])
+        assert ("Skipping to avoid parser lock" in result.output) == expect_warning
+
+    # Without the inherited byte limit the same child file must fail templating.
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[
+            command,
+            ["--ignore-local-config", "--dialect", "ansi", str(subdir / "big.sql")],
+        ],
+    )
+    assert "TMP" in result.stdout + result.stderr
+
+
+def test__cli__large_file_skip_warn_with_fail(tmp_path):
+    """Suppressing warnings must not turn a failed pre-commit check into a pass."""
+    config = tmp_path / "extra.cfg"
+    config.write_text(
+        "[sqlfluff]\ndialect = ansi\nlarge_file_skip_byte_limit = 5\n"
+        "large_file_skip_warn = False\nlarge_file_skip_fail = True\n"
+    )
+    path = tmp_path / "big.sql"
+    path.write_text("SELECT 1;\n")
+    result = invoke_assert_code(
+        ret_code=1, args=[lint, ["--config", str(config), str(path)]]
+    )
+    assert "Skipping to avoid parser lock" not in result.output
+
+
+def test__cli__large_file_skip_warn_char_limit(tmp_path):
+    """Only the skip message is suppressed, not the character limit deprecation."""
+    config = tmp_path / "extra.cfg"
+    config.write_text(
+        "[sqlfluff]\ndialect = ansi\nlarge_file_skip_char_limit = 5\n"
+        "large_file_skip_warn = False\n"
+    )
+    result = invoke_assert_code(
+        args=[render, ["--config", str(config), "-"]], cli_input="SELECT 1;\n"
+    )
+    assert "Skipping to avoid parser lock" not in result.output
+    assert "will be removed in a future release" in result.output
+
+
 def test__cli__command_lint_large_file_skip_fail(tmpdir):
     """Test that `lint` returns exit code 1 when large_file_skip_fail is set.
 
@@ -2719,3 +3770,168 @@ def test__cli__command_fix_large_file_skip_fail(tmpdir):
         ret_code=1,
         args=[fix, ["--config", config_path, sql_path]],
     )
+
+
+def test__cli__command_render_large_file_skip(tmpdir):
+    """Test that `render` reports a byte-limit skip without a traceback.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    # Create a SQL file larger than the byte limit.
+    sql_path = str(tmpdir / "big.sql")
+    with open(sql_path, "w") as f:
+        f.write("SELECT 1;\n")
+
+    # Write a config file that sets the byte limit very low.
+    config_path = str(tmpdir / "extra.cfg")
+    with open(config_path, "w") as f:
+        f.write("[sqlfluff]\ndialect = ansi\nlarge_file_skip_byte_limit = 5\n")
+
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[render, ["--config", config_path, sql_path]],
+    )
+    # The skip should be reported rather than raising `SQLFluffSkipFile`.
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_large_file_skip_fail(tmpdir):
+    """Test that `render` returns exit code 1 when large_file_skip_fail is set.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    # Create a SQL file larger than the byte limit.
+    sql_path = str(tmpdir / "big.sql")
+    with open(sql_path, "w") as f:
+        f.write("SELECT 1;\n")
+
+    # Write a config file that sets the byte limit very low and
+    # enables large_file_skip_fail.
+    config_path = str(tmpdir / "extra.cfg")
+    with open(config_path, "w") as f:
+        f.write(
+            "[sqlfluff]\n"
+            "dialect = ansi\n"
+            "large_file_skip_byte_limit = 5\n"
+            "large_file_skip_fail = True\n"
+        )
+
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[render, ["--config", config_path, sql_path]],
+    )
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_char_limit_skip(tmpdir):
+    """Test that `render` reports a char-limit skip without an IndexError.
+
+    The templater skips the file (rendering no variants) instead of raising,
+    which used to crash on `rendered.templated_variants[0]`.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    config_path = str(tmpdir / "extra.cfg")
+    with open(config_path, "w") as f:
+        f.write("[sqlfluff]\ndialect = ansi\nlarge_file_skip_char_limit = 10\n")
+
+    result = invoke_assert_code(
+        ret_code=0,
+        args=[render, ["--config", config_path, "-"]],
+        cli_input="SELECT 1 FROM tbl_with_a_long_name\n",
+    )
+    # The skip should be reported rather than raising IndexError.
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_char_limit_skip_fail(tmpdir):
+    """Test that a char-limit skip exits 1 when large_file_skip_fail is set.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    config_path = str(tmpdir / "extra.cfg")
+    with open(config_path, "w") as f:
+        f.write(
+            "[sqlfluff]\n"
+            "dialect = ansi\n"
+            "large_file_skip_char_limit = 10\n"
+            "large_file_skip_fail = True\n"
+        )
+
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[render, ["--config", config_path, "-"]],
+        cli_input="SELECT 1 FROM tbl_with_a_long_name\n",
+    )
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_char_limit_skip_fail_file_config(tmp_path, monkeypatch):
+    """A file-level `large_file_skip_fail` also fails char-limit skips.
+
+    The char-limit check uses the per-file config, so the exit-code check must
+    read `large_file_skip_fail` from that same config rather than the root one.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    (tmp_path / ".sqlfluff").write_text("[sqlfluff]\ndialect = ansi\n")
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    (subdir / ".sqlfluff").write_text(
+        "[sqlfluff]\nlarge_file_skip_char_limit = 10\nlarge_file_skip_fail = True\n"
+    )
+    (subdir / "query.sql").write_text("SELECT 1 FROM tbl_with_a_long_name\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[render, ["sub/query.sql"]],
+    )
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_byte_limit_skip_fail_file_config(tmp_path, monkeypatch):
+    """A file-level `large_file_skip_fail` also fails byte-limit skips.
+
+    The byte-limit check also uses the per-file config (nested `.sqlfluff`), so
+    the exit-code check must read `large_file_skip_fail` from that config too.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    (tmp_path / ".sqlfluff").write_text("[sqlfluff]\ndialect = ansi\n")
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    (subdir / ".sqlfluff").write_text(
+        "[sqlfluff]\nlarge_file_skip_byte_limit = 5\nlarge_file_skip_fail = True\n"
+    )
+    (subdir / "big.sql").write_text("SELECT 1;\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[render, ["sub/big.sql"]],
+    )
+    assert "Skipping to avoid parser lock" in result.output
+
+
+def test__cli__command_render_char_limit_skip_fail_inline_config(tmp_path, monkeypatch):
+    """An inline `large_file_skip_fail` also fails char-limit skips.
+
+    Inline config directives are applied to the per-file config before
+    templating, so the exit-code check must read the per-file config.
+
+    https://github.com/sqlfluff/sqlfluff/issues/8979
+    """
+    (tmp_path / ".sqlfluff").write_text("[sqlfluff]\ndialect = ansi\n")
+    (tmp_path / "query.sql").write_text(
+        "-- sqlfluff:large_file_skip_char_limit:10\n"
+        "-- sqlfluff:large_file_skip_fail:True\n"
+        "SELECT 1 FROM tbl_with_a_long_name\n"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = invoke_assert_code(
+        ret_code=1,
+        args=[render, ["query.sql"]],
+    )
+    assert "Skipping to avoid parser lock" in result.output

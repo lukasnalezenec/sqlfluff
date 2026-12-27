@@ -1,6 +1,7 @@
 """Test the BaseSegment class."""
 
 import pickle
+from itertools import product
 
 import pytest
 
@@ -280,6 +281,158 @@ def test__parser__base_segments_base_compare(DummySegment, DummyAuxSegment):
     assert ds1 != dsa2
 
 
+def test__parser__base_segments_raw_segment_index(DummySegment):
+    """Test raw_segment_index() gives the same answers as list.index()."""
+    template = TemplatedFile.from_string("foobar")
+    foo = RawSegment("foo", PositionMarker(slice(0, 3), slice(0, 3), template))
+    bar = RawSegment("bar", PositionMarker(slice(3, 6), slice(3, 6), template))
+    # Two zero length segments at the same position are equal.
+    empty1 = RawSegment("", PositionMarker(slice(3, 3), slice(3, 3), template))
+    empty2 = RawSegment("", PositionMarker(slice(3, 3), slice(3, 3), template))
+    # A copy shares the uuid of the original, so they are equal too.
+    seg = DummySegment([foo, empty1, empty2, bar, foo.copy()])
+    for probe in (
+        foo,
+        bar,
+        # Equal to an earlier segment in the list, which is found first.
+        empty2,
+        seg.raw_segments[4],
+        # Equal segments which aren't in the list: a copy, a new segment at
+        # the same position, and a segment with the same uuid but no position.
+        bar.copy(),
+        RawSegment("bar", PositionMarker(slice(3, 6), slice(3, 6), template)),
+        RawSegment("bar", uuid=bar.uuid),
+    ):
+        assert seg.raw_segment_index(probe) == seg.raw_segments.index(probe)
+    # Segments which aren't equal to any of them raise, like list.index().
+    for probe in (
+        RawSegment("bar", PositionMarker(slice(0, 3), slice(0, 3), template)),
+        RawSegment("bar"),
+    ):
+        with pytest.raises(ValueError):
+            seg.raw_segment_index(probe)
+
+
+def test__parser__base_segments_select_children(DummySegment):
+    """Test the .select_children() method."""
+    template = TemplatedFile.from_string("abcde")
+    a, b, c, d, e = (
+        RawSegment(raw, PositionMarker(slice(i, i + 1), slice(i, i + 1), template))
+        for i, raw in enumerate("abcde")
+    )
+    seg = DummySegment([a, b, c, d, e])
+    # Between the start and stop segments, excluding both.
+    assert seg.select_children(start_seg=a, stop_seg=e) == [b, c, d]
+    # Only the segments which pass select_if.
+    assert seg.select_children(select_if=lambda s: s.raw != "c") == [a, b, d, e]
+    # Stops at the first segment which fails loop_while.
+    assert seg.select_children(start_seg=a, loop_while=lambda s: s.raw != "d") == [
+        b,
+        c,
+    ]
+
+
+def _reference_recursive_crawl(
+    segment,
+    *seg_type,
+    recurse_into=True,
+    no_recursive_seg_type=None,
+    allow_self=True,
+):
+    """The plain recursive crawl, which starts a crawl of every child.
+
+    .recursive_crawl() may skip the children which neither match nor contain a
+    match, but must not change which segments it yields, or their order.
+    """
+    if isinstance(no_recursive_seg_type, str):
+        no_recursive_seg_type = [no_recursive_seg_type]
+
+    if allow_self and segment.is_type(*seg_type):
+        match = True
+        yield segment
+    else:
+        match = False
+
+    if not segment.descendant_type_set.intersection(seg_type):
+        return None
+
+    if recurse_into or not match:
+        for seg in segment.segments:
+            if not no_recursive_seg_type or not seg.is_type(*no_recursive_seg_type):
+                yield from _reference_recursive_crawl(
+                    seg,
+                    *seg_type,
+                    recurse_into=recurse_into,
+                    no_recursive_seg_type=no_recursive_seg_type,
+                )
+
+
+# What to look for: only leaves, segments which can nest, several types at once,
+# every raw segment, and types which most of the trees don't contain.
+_RECURSIVE_CRAWL_TYPES = [
+    ("numeric_literal",),
+    ("expression",),
+    ("select_statement", "bracketed"),
+    ("raw",),
+    ("unparsable",),
+    ("case_expression",),
+]
+# Every combination of the options which change where a crawl goes.
+_RECURSIVE_CRAWL_OPTIONS = [
+    {
+        "recurse_into": recurse_into,
+        "no_recursive_seg_type": no_recursive_seg_type,
+        "allow_self": allow_self,
+    }
+    for recurse_into, no_recursive_seg_type, allow_self in product(
+        [True, False],
+        [None, "bracketed", ["expression", "select_statement"]],
+        [True, False],
+    )
+]
+
+
+@pytest.mark.parametrize(
+    "raw_sql_in",
+    [
+        # Flat.
+        "SELECT a, b FROM t WHERE c = 1",
+        # Nested expressions and subqueries.
+        "SELECT (a + (b * c)) AS x FROM (SELECT d FROM (SELECT 1 AS d) AS i) AS s",
+        # A CTE, a set expression and more than one statement.
+        "WITH c AS (SELECT 1 AS a) SELECT a FROM c UNION ALL SELECT 2; SELECT 3",
+        # A case expression and functions, with a join.
+        (
+            "SELECT CASE WHEN a = 1 THEN f(b, g(c)) ELSE 0 END "
+            "FROM t1 JOIN t2 ON t1.id = t2.id"
+        ),
+        # Sections that don't parse: one inside an expression, one at the top level.
+        "SELECT 1 FROM t WHERE x = (3 4 5) AND y = 6; asd 3 qwe 4",
+    ],
+)
+def test__parser__base_segments_recursive_crawl(raw_sql_in):
+    """Test .recursive_crawl() finds the same segments as a crawl of every child.
+
+    Crawls start at every segment of the tree, so each one is crawled from above
+    and from within. Segments are compared by id, as segments with the same
+    content are equal.
+    """
+    tree = Linter(dialect="ansi").parse_string(raw_sql_in).tree
+    mismatches = []
+    for start in tree.recursive_crawl_all():
+        for seg_type, options in product(
+            _RECURSIVE_CRAWL_TYPES, _RECURSIVE_CRAWL_OPTIONS
+        ):
+            crawled = [id(seg) for seg in start.recursive_crawl(*seg_type, **options)]
+            expected = [
+                id(seg)
+                for seg in _reference_recursive_crawl(start, *seg_type, **options)
+            ]
+            if crawled != expected:
+                mismatches.append((start.type, seg_type, options))
+    assert not mismatches
+
+
 def test__parser__base_segments_pickle_safe(raw_segments):
     """Test pickling and unpickling of BaseSegment."""
     test_seg = BaseSegment([BaseSegment(raw_segments)])
@@ -475,6 +628,102 @@ def test__parser__raw_segment_raw_normalized():
     assert bs1.raw_normalized() == 'A".E'
 
 
+def test__parser__base_segments_cached_property_names_autodetected():
+    """Test that _cached_property_names is auto-detected by the metaclass."""
+    # BaseSegment should have all its @cached_property fields detected.
+    expected_base = {
+        "_hash",
+        "is_code",
+        "_code_indices",
+        "is_comment",
+        "is_whitespace",
+        "raw",
+        "descendant_type_set",
+        "direct_descendant_type_set",
+        "raw_upper",
+        "raw_segments",
+        "_raw_segment_indices",
+        "raw_segments_with_ancestors",
+        "source_fixes",
+        "first_non_whitespace_segment_raw_upper",
+        "is_templated",
+    }
+    assert BaseSegment._cached_property_names == expected_base
+
+    # RawSegment inherits BaseSegment's cached props and adds its own.
+    assert "representation" in RawSegment._cached_property_names
+    assert RawSegment._cached_property_names == expected_base | {"representation"}
+
+    # Stale names from the old hardcoded list should NOT be present.
+    assert "matched_length" not in BaseSegment._cached_property_names
+    assert "full_type_set" not in BaseSegment._cached_property_names
+
+
+def test__parser__base_segments_recalculate_caches_clears_all():
+    """Test that _recalculate_caches clears every @cached_property."""
+    template = TemplatedFile.from_string("foobar")
+    rs = RawSegment("foobar", PositionMarker(slice(0, 6), slice(0, 6), template))
+    bs = BaseSegment([rs])
+
+    # Populate caches by accessing them.
+    bs.is_code
+    bs.raw
+    bs._hash
+    assert "_hash" in bs.__dict__
+    assert "raw" in bs.__dict__
+    assert "is_code" in bs.__dict__
+
+    # Clear them.
+    bs._recalculate_caches()
+    assert "_hash" not in bs.__dict__
+    assert "raw" not in bs.__dict__
+    assert "is_code" not in bs.__dict__
+
+
+def test__parser__base_segments_pos_marker_invalidation(raw_seg):
+    """Test that reassigning pos_marker invalidates pos-dependent caches.
+
+    Regression test for issue #3855: _hash and is_templated both read
+    pos_marker, but only `segments` reassignment triggered cache
+    invalidation. After fixing, pos_marker reassignment should also
+    clear caches so stale values are not retained.
+    """
+    template = TemplatedFile.from_string("foobar")
+    seg = RawSegment("foobar", PositionMarker(slice(0, 6), slice(0, 6), template))
+
+    # Populate _hash cache.
+    old_hash = seg._hash
+    assert "_hash" in seg.__dict__
+
+    # Reassign pos_marker to a different source slice.
+    seg.pos_marker = PositionMarker(slice(6, 12), slice(6, 12), template)
+
+    # _hash should have been invalidated and recomputed with new slice.
+    assert "_hash" not in seg.__dict__
+    new_hash = seg._hash
+    assert new_hash != old_hash
+
+
+def test__parser__base_segments_copy_pos_marker_invalidation(raw_seg):
+    """Test that copy() + pos_marker reassignment doesn't keep stale caches.
+
+    This is the real-world path in _position_segments: copy inherits
+    cached values from the original, then pos_marker is reassigned.
+    The stale cache must be cleared.
+    """
+    template = TemplatedFile.from_string("foobar")
+    seg = RawSegment("foobar", PositionMarker(slice(0, 6), slice(0, 6), template))
+    original_hash = seg._hash
+
+    copied = seg.copy()
+    # copy() transfers cached values via __dict__.update.
+    assert copied._hash == original_hash
+
+    # Reassign pos_marker (as _position_segments does).
+    copied.pos_marker = PositionMarker(slice(6, 12), slice(6, 12), template)
+    assert copied._hash != original_hash
+
+
 def test__parser__base_segments_structural_simplify_with_position():
     """Test structural_simplify with 3-element tuple (with position)."""
     # This covers lines 603 and 614 in base.py
@@ -489,3 +738,188 @@ def test__parser__base_segments_structural_simplify_with_position():
     assert result_nested["start_line_no"] == 1
     assert result_nested["parent"]["child"] == "val"
     assert result_nested["parent"]["start_line_no"] == 1
+
+
+def test__parser__base_segments_pos_marker_from_children():
+    """BaseSegment infers pos_marker across non-monotonic children or None."""
+    template = TemplatedFile.from_string("abcdef")
+    late = RawSegment("de", PositionMarker(slice(3, 5), slice(4, 6), template))
+    early = RawSegment("ab", PositionMarker(slice(1, 6), slice(1, 3), template))
+    seg = BaseSegment((late, early))
+    assert seg.pos_marker is not None
+    assert seg.pos_marker.source_slice == slice(1, 6)
+    assert seg.pos_marker.templated_slice == slice(1, 6)
+    assert late.get_parent() == (seg, 0)
+    assert early.get_parent() == (seg, 1)
+
+    # If any child lacks a pos_marker, the parent pos_marker remains None.
+    unpositioned = RawSegment("x")
+    seg_no_pos = BaseSegment((late, unpositioned))
+    assert seg_no_pos.pos_marker is None
+
+    # Direct set_parent still updates weakref and index.
+    late.set_parent(seg_no_pos, 0)
+    assert late.get_parent() == (seg_no_pos, 0)
+
+
+def test__parser__base_segments_cached_property_behavior():
+    """Lock-free _cached_property preserves descriptor, del, and subclass semantics."""
+    from functools import cached_property
+
+    # Class access returns descriptor with docstring preserved.
+    assert BaseSegment.raw.__doc__ is not None
+
+    template = TemplatedFile.from_string("foo")
+    rs = RawSegment("foo", PositionMarker(slice(0, 3), slice(0, 3), template))
+    bs = BaseSegment((rs,))
+
+    assert bs.raw == "foo"
+    assert "raw" in bs.__dict__
+    del bs.raw
+    assert "raw" not in bs.__dict__
+    assert bs.raw == "foo"
+
+    # Subclass using stdlib functools.cached_property is auto-detected and
+    # invalidated on both segments and pos_marker reassignment.
+    class CustomCachedSegment(BaseSegment):
+        type = "custom_cached"
+
+        @cached_property
+        def custom_pos_val(self) -> int:
+            return self.pos_marker.working_line_no if self.pos_marker else -1
+
+    assert "custom_pos_val" in CustomCachedSegment._cached_property_names
+    assert "custom_pos_val" in CustomCachedSegment._pos_cached_property_names
+
+    cs = CustomCachedSegment((rs,))
+    assert cs.custom_pos_val == 1
+    cs.pos_marker = PositionMarker(slice(0, 3), slice(0, 3), template, 7, 1)
+    assert "custom_pos_val" not in cs.__dict__
+    assert cs.custom_pos_val == 7
+
+
+def test__parser__base_segments_is_type_fast_path_and_override(DummySegment):
+    """is_type handles 0/1/N args and subclasses overriding class_is_type."""
+    template = TemplatedFile.from_string("foo")
+    rs = RawSegment("foo", PositionMarker(slice(0, 3), slice(0, 3), template))
+    seg = DummySegment((rs,))
+
+    assert not seg.is_type()
+    assert seg.is_type("dummy")
+    assert seg.is_type("base")
+    assert not seg.is_type("other")
+    assert seg.is_type("other", "dummy")
+    assert not seg.is_type("other", "nope")
+
+    class CustomTypeSegment(BaseSegment):
+        type = "custom_type"
+
+        @classmethod
+        def class_is_type(cls, *seg_type: str) -> bool:
+            return "magic" in seg_type or super().class_is_type(*seg_type)
+
+    class ChildCustomTypeSegment(CustomTypeSegment):
+        type = "child_custom_type"
+
+    assert CustomTypeSegment._custom_class_is_type is True
+    assert ChildCustomTypeSegment._custom_class_is_type is True
+    cseg = ChildCustomTypeSegment((rs,))
+    assert cseg.is_type("magic")
+    assert cseg.is_type("nope", "magic")
+    assert cseg.is_type("custom_type")
+    assert not cseg.is_type("other")
+
+
+def test__parser__base_segments_recursive_crawl_edge_cases(
+    generate_test_segments, DummyAuxSegment
+):
+    """recursive_crawl handles empty args, empty no_recursive list, and deep trees."""
+    leaves = generate_test_segments(["foo"])
+    seg = DummyAuxSegment(leaves)
+    assert list(seg.recursive_crawl()) == []
+    assert list(seg.recursive_crawl("raw", no_recursive_seg_type=[])) == list(leaves)
+    assert list(seg.recursive_crawl("raw", no_recursive_seg_type=["raw"])) == []
+    assert (
+        list(seg.recursive_crawl("raw", no_recursive_seg_type=["other", "raw"])) == []
+    )
+    # no_recursive_seg_type does not exclude self when allow_self=True.
+    assert list(
+        seg.recursive_crawl("dummy_aux", no_recursive_seg_type="dummy_aux")
+    ) == [seg]
+
+    # Iterative stack survives depth exceeding Python's default recursion limit
+    # (descendant_type_set is warmed bottom-up so only recursive_crawl is tested).
+    node = DummyAuxSegment(leaves)
+    _ = node.descendant_type_set
+    for _ in range(1200):
+        node = DummyAuxSegment((node,))
+        _ = node.descendant_type_set
+    assert list(node.recursive_crawl("raw")) == list(leaves)
+
+
+def test__parser__base_segments_selective_invalidation_and_copy_caches(DummySegment):
+    """pos_marker invalidation and deep copy preserve safe caches and clear unsafe."""
+    template = TemplatedFile.from_string("foobar")
+    rs1 = RawSegment("foo", PositionMarker(slice(0, 3), slice(0, 3), template))
+    rs2 = RawSegment("bar", PositionMarker(slice(3, 6), slice(3, 6), template))
+    seg = DummySegment((rs1, rs2))
+
+    # Populate both segment-only and child-ref/pos caches.
+    dts = seg.descendant_type_set
+    raw_str = seg.raw
+    orig_hash = seg._hash
+    orig_raws = seg.raw_segments
+    orig_anc = seg.raw_segments_with_ancestors
+    assert orig_raws == [rs1, rs2]
+    assert len(orig_anc) == 2
+
+    # Reassigning pos_marker clears _hash/is_templated, preserves descendant_type_set.
+    seg.pos_marker = PositionMarker(slice(3, 6), slice(3, 6), template, 2, 1)
+    assert "_hash" not in seg.__dict__
+    assert seg._hash != orig_hash
+    assert seg.__dict__["descendant_type_set"] is dts
+    assert seg.__dict__["raw"] is raw_str
+
+    # Deep copy preserves immutable value caches but clears child-reference caches.
+    copied = seg.copy()
+    assert copied.__dict__["descendant_type_set"] is dts
+    assert copied.__dict__["raw"] is raw_str
+    assert "raw_segments" not in copied.__dict__
+    assert "raw_segments_with_ancestors" not in copied.__dict__
+    assert copied.raw_segments[0] is not seg.raw_segments[0]
+    assert copied.raw_segments[0].get_parent() == (copied, 0)
+
+    # _position_segments repositioning preserves descendant_type_set and clears _hash.
+    shifted_parent = PositionMarker(slice(0, 6), slice(0, 6), template, 5, 1)
+    repositioned = BaseSegment._position_segments((seg,), parent_pos=shifted_parent)
+    rep_seg = repositioned[0]
+    assert rep_seg is not seg
+    assert rep_seg.pos_marker.working_loc == (5, 1)
+    assert rep_seg.__dict__["descendant_type_set"] is dts
+    assert "raw_segments" not in rep_seg.__dict__
+    assert rep_seg.raw_segments[0].pos_marker.working_loc == (5, 1)
+
+    # _position_segments falls back to custom copy() when overridden.
+    class CustomCopySegment(DummySegment):
+        copy_calls = 0
+
+        def copy(self, segments=None, parent=None, parent_idx=None):
+            CustomCopySegment.copy_calls += 1
+            return super().copy(segments=segments, parent=parent, parent_idx=parent_idx)
+
+    custom_seg = CustomCopySegment((rs1, rs2))
+    rep_custom = BaseSegment._position_segments(
+        (custom_seg,), parent_pos=shifted_parent
+    )[0]
+    assert CustomCopySegment.copy_calls == 1
+    assert isinstance(rep_custom, CustomCopySegment)
+    assert rep_custom.pos_marker.working_loc == (5, 1)
+
+    # Mutating a copied child's .segments invalidates ancestor caches too.
+    nested = DummySegment((DummySegment((rs1,)), rs2))
+    assert nested.raw == "foobar"
+    nested_copy = nested.copy()
+    assert nested_copy.raw == "foobar"
+    nested_copy.segments[0].segments = (RawSegment("baz", rs1.pos_marker),)
+    assert "raw" not in nested_copy.__dict__
+    assert nested_copy.raw == "bazbar"

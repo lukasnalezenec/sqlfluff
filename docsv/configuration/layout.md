@@ -99,18 +99,18 @@ align_scope = bracketed
 ```
 
 Of these configuration values, the `align_scope` is potentially
-the least obvious. The following example illustrates the impact it has.
+the least obvious. The following examples illustrate the impact it has.
+
+| align_within  | align_scope | Result                                                |
+| ------------- | ----------- | ----------------------------------------------------- |
+| select_clause | bracketed   | Aliases aligned within the respective `SELECT` clause |
 
 ```sql
--- With
---    align_scope = bracketed
---    align_within = select_clause
-
-WITH foo as (
+WITH foo AS (
    SELECT
       a,
       b,
-      c     AS first_column
+      c     AS first_column,
       d + e AS second_column
 )
 
@@ -118,45 +118,104 @@ SELECT
    a           AS first_column,
    (a + b) / 2 AS third_column
 FROM foo AS bar;
+```
 
--- With
---    align_scope = bracketed
---    align_within = statement
+| align_within | align_scope | Result                                                                                       |
+| ------------ | ----------- | -------------------------------------------------------------------------------------------- |
+| statement    | bracketed   | Aliases aligned within the statement (e.g., aliases in `SELECT`, `FROM`, and `JOIN` clauses) |
 
-WITH foo as (
+```sql
+WITH foo AS (
    SELECT
       a,
       b,
-      c     AS first_column
+      c     AS first_column,
       d + e AS second_column
 )
 
 SELECT
    a           AS first_column,
    (a + b) / 2 AS third_column
-FROM foo       AS bar            -- Now the FROM alias is also aligned.
+FROM foo       AS bar;           -- Now the FROM alias is also aligned.
+```
 
--- With
---    align_scope = file
---    align_within = select_clause
+| align_within  | align_scope | Result                                                                                 |
+| ------------- | ----------- | -------------------------------------------------------------------------------------- |
+| select_clause | file        | Aliases aligned across the `SELECT` clauses in the inner and outer queries in the file |
 
-WITH foo as (
+```sql
+WITH foo AS (
    SELECT
       a,
       b,
-      c        AS first_column   -- Now the aliases here are aligned
-      d + e    AS second_column  -- with the outer query.
+      c        AS first_column,  -- Now the aliases here are aligned
+      d + e    AS second_column
 )
 
 SELECT
-   a           AS first_column,
+   a           AS first_column,  -- with the outer query.
    (a + b) / 2 AS third_column
-FROM foo AS bar
-
--- With
---    align_scope = file
---    align_within = statement
+FROM foo AS bar;
 ```
+
+| align_within | align_scope | Result                                                                  |
+| ------------ | ----------- | ----------------------------------------------------------------------- |
+| statement    | file        | Aliases aligned across the inner and outer queries within the statement |
+
+```sql
+WITH foo AS (
+   SELECT
+      a,
+      b,
+      c        AS first_column,
+      d + e    AS second_column -- Now the aliases here are aligned
+)
+
+SELECT
+   a           AS first_column, -- with the outer query aliases
+   (a + b) / 2 AS third_column
+FROM foo       AS bar;          -- and the FROM alias.
+```
+
+### Aligning column definitions in CREATE TABLE
+
+The same mechanism can align column definitions in a `CREATE TABLE`
+statement. For example, this SQL:
+
+```sql
+CREATE TABLE foo (
+    id INT NOT NULL,
+    long_column_name VARCHAR(255) NOT NULL,
+    x BOOLEAN
+);
+```
+
+can be fixed to:
+
+```sql
+CREATE TABLE foo (
+    id               INT          NOT NULL,
+    long_column_name VARCHAR(255) NOT NULL,
+    x                BOOLEAN
+);
+```
+
+with this configuration:
+
+```ini
+[sqlfluff:layout:type:data_type]
+spacing_before = align
+align_within = create_table_statement
+
+[sqlfluff:layout:type:column_constraint_segment]
+spacing_before = align
+align_within = create_table_statement
+```
+
+The `data_type` entry aligns the data types. The `column_constraint_segment`
+entry aligns constraints such as `NOT NULL` in a separate column after the
+data type. If only the data types need to be aligned, the
+`column_constraint_segment` entry can be omitted.
 
 ## Templating and alignment coordinate space
 
@@ -244,6 +303,58 @@ When controlling line breaks, we are trying to achieve a few different things:
    less common cases, it may also be desirable for some elements to have both
    a line break *before and after* (e.g. a set operator such as `UNION`).
 
+### Long Lists
+
+When a comma separated list (for example the terms of a `GROUP BY`,
+or the arguments of a function) is too long for one line, *SQLFluff* puts
+each element of the list on its own line. To put as many elements on each
+line as fit within the line length instead, set `list_wrapping` in
+the `sqlfluff:indentation` section of your config file:
+
+```ini
+[sqlfluff:indentation]
+list_wrapping = fill
+```
+
+For example, with a `max_line_length` of 45, the default layout is:
+
+```sql
+SELECT a
+FROM tbl
+GROUP BY
+    long_column_name1,
+    long_column_name2,
+    long_column_name3,
+    long_column_name4
+```
+
+With `list_wrapping = fill`, it becomes:
+
+```sql
+SELECT a
+FROM tbl
+GROUP BY
+    long_column_name1, long_column_name2,
+    long_column_name3, long_column_name4
+```
+
+The configured position of commas (see
+[Configuring layout and spacing](#configuring-layout-and-spacing))
+still applies where a line is broken. Operators such as `AND`
+or `+` are not filled, and still get one line break each.
+The fill only breaks a line that is too long. It does not join
+lines, so it keeps the line breaks that are already in a list.
+[LT05](../reference/rules/layout#lt05) does not break inside a
+template tag. When one tag renders the whole list, the line stays
+too long, with either value of `list_wrapping`.
+
+::: tip NOTE
+When a select clause has more than one target,
+[LT09](../reference/rules/layout#lt09) puts each target on its own line,
+at any line length. It is one of the rules which `sqlfluff format`
+applies. To also fill the select targets, add `LT09` to `exclude_rules`.
+:::
+
 
 ## Indentation
 
@@ -272,11 +383,6 @@ FROM indented_the_same_as_select
 ```
 
 ### Comment Indents
-
-::: tip NOTE
-The notes here about block comments are not implemented prior
-to 2.0.x. They should be coming in that release or soon after.
-:::
 
 **Comments** are dealt with differently, depending on whether they're
 *block* comments (`/* like this */`), which might optionally
@@ -661,6 +767,44 @@ ON condition1
 AND condition2
 ```
 
+There is also an `indented_using_on_newline` config (defaulted to
+`False`) which can be set to `True` to indent the `USING` or `ON`
+clause one level deeper than a joined table on its own line when `indented_using_on` is also enabled.
+For example, with `indented_using_on_newline` set to `True` and
+`implicit_indents` set to `allow`:
+
+```sql
+SELECT
+   a,
+   b
+FROM my_table
+JOIN
+   another_table
+      ON condition1
+         AND condition2
+JOIN
+   yet_another_table
+      USING (id_field)
+```
+
+A join written on a single line (e.g. `JOIN another_table ON condition1`)
+is unaffected. However, when `indented_using_on_newline` is set to `True`
+and the `ON` or `USING` clause is on its own line, the joined table is
+expected to be on its own line too, so the following:
+
+```sql
+JOIN another_table
+   ON condition1
+```
+
+would become:
+
+```sql
+JOIN
+   another_table
+      ON condition1
+```
+
 There is also a similar `indented_ctes` config (defaulted to
 `False`) which can be set to `True` to enforce CTEs to be
 indented within the `WITH` clause:
@@ -698,6 +842,37 @@ to indentation. However, if you have other versions of indentation which are
 supported by published style guides, then please submit an issue on GitHub
 to have that variation supported by *SQLFluff*.
 
+#### Preserving indentation in selected clauses
+
+Use `skip_indentation_in` to keep the existing indentation on lines that
+contain part of a particular segment. It takes a comma-separated list of
+segment types from the [parse tree](#configuring-layout-and-spacing).
+The default is `script_content`, which preserves indentation inside Exasol
+scripts. To also preserve indentation in a select list, keep that default
+in your list:
+
+```ini
+[sqlfluff:indentation]
+skip_indentation_in = script_content, select_clause
+```
+
+With this configuration, save the following query as `query.sql` and run
+`sqlfluff lint --dialect ansi --rules LT02 query.sql`:
+
+```sql
+SELECT
+  customer_id,
+  amount
+FROM payments
+WHERE
+  amount > 0;
+```
+
+By default, LT02 reports all three lines with two-space indents. With the
+exclusion, it reports only the `WHERE` condition. Running `sqlfluff fix`
+with the same options indents that condition by four spaces and keeps the
+two-space indents in the select list.
+
 ### Configuring layout and spacing
 
 The `[sqlfluff:layout]` section of the config controls the treatment of
@@ -714,6 +889,26 @@ applies to elements of the *type* `comma`, i.e. `,`.
 spacing_before = touch
 line_position = trailing
 ```
+
+::: tip NOTE
+The available types depend on the selected dialect and the SQL being
+parsed. To discover them, parse a representative query using the same
+dialect:
+
+```bash
+$ sqlfluff parse query.sql --dialect ansi
+...
+|            select_clause:
+...
+|                comma:                                        ','
+...
+|            from_clause:
+```
+
+The labels in the parse tree, such as `select_clause`, `comma`
+and `from_clause`, are the segment types to use in
+`[sqlfluff:layout:type:<type>]` section headings.
+:::
 
 Within these configurable sections there are a few key elements which are
 available:
@@ -736,6 +931,39 @@ available:
     by the spacing found in a qualified identifier like
     `my_schema.my_table` which uses `touch:inline` or other clauses
     where we want to force some elements to be on the same line.
+
+  * `any` accepts the existing spacing on the same line, including no space.
+    Use it with `spacing_before` or `spacing_after` for the gap next to an
+    element, or with `spacing_within` for gaps inside it, including inside
+    nested elements.
+
+    For example, use this `.sqlfluff` file to keep the spacing after commas
+    while running only the spacing rule (`LT01`).
+
+    ```ini
+    [sqlfluff]
+    dialect = ansi
+    rules = LT01
+
+    [sqlfluff:layout:type:comma]
+    spacing_after = any
+    ```
+
+    Save this SQL as `query.sql`.
+
+    ```sql
+    SELECT  a ,b,   c FROM t;
+    ```
+
+    Running `sqlfluff fix query.sql` removes the extra space after `SELECT`
+    and the space before the first comma. It keeps zero spaces after the
+    first comma and three after the second.
+
+    ```sql
+    SELECT a,b,   c FROM t;
+    ```
+
+    If you omit `spacing_after = any`, `LT01` uses one space after each comma.
 
 * **Line Position**: set using the `line_position` option. By default
   this is unset, which implies no particular line position requirements. The
@@ -909,6 +1137,24 @@ available:
     ```ini
     [sqlfluff:layout:type:join_on_condition]
     keyword_line_position = trailing
+    ```
+
+    To put `ON` on a line by itself, with the join target above it and the
+    condition below it, use `alone:strict` instead:
+
+    ```ini
+    [sqlfluff:layout:type:join_on_condition]
+    keyword_line_position = alone:strict
+    ```
+
+    With LT14 enabled, SQLFluff formats a join like this:
+
+    ```sql
+    SELECT a.fld
+    FROM source_data AS a
+    LEFT JOIN source_data AS b
+        ON
+            a.fld = b.fld
     ```
 
   * The keyword positioning is valid across a number of different clauses. For example,

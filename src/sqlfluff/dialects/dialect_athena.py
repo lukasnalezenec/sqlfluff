@@ -376,17 +376,33 @@ class MapTypeSegment(BaseSegment):
 
 
 class MapTypeSchemaSegment(BaseSegment):
-    """Expression to construct the schema of a MAP datatype."""
+    """Expression to construct the schema of a MAP datatype.
+
+    Athena supports MAP<KEY_TYPE, VALUE_TYPE> in DDL and
+    MAP(KEY_TYPE, VALUE_TYPE) in queries.
+    https://docs.aws.amazon.com/athena/latest/ug/data-types.html
+    """
 
     type = "map_type_schema"
-    match_grammar = Bracketed(
-        Sequence(
-            Ref("PrimitiveTypeSegment"),
-            Ref("CommaSegment"),
-            Ref("DatatypeSegment"),
+    match_grammar = OneOf(
+        Bracketed(
+            Sequence(
+                Ref("PrimitiveTypeSegment"),
+                Ref("CommaSegment"),
+                Ref("DatatypeSegment"),
+            ),
+            bracket_pairs_set="angle_bracket_pairs",
+            bracket_type="angle",
         ),
-        bracket_pairs_set="angle_bracket_pairs",
-        bracket_type="angle",
+        Bracketed(
+            Sequence(
+                Ref("PrimitiveTypeSegment"),
+                Ref("CommaSegment"),
+                Ref("DatatypeSegment"),
+            ),
+            bracket_pairs_set="bracket_pairs",
+            bracket_type="round",
+        ),
     )
 
 
@@ -495,6 +511,7 @@ class StatementSegment(ansi.StatementSegment):
             Ref("PrepareStatementSegment"),
             Ref("ExecuteStatementSegment"),
             Ref("ShowStatementSegment"),
+            Ref("UsingExternalFunctionSegment"),
         ],
         remove=[
             Ref("TransactionStatementSegment"),
@@ -649,7 +666,9 @@ class ValuesClauseSegment(ansi.ValuesClauseSegment):
 
     match_grammar = Sequence(
         "VALUES",
+        Indent,
         Delimited(Ref("ExpressionSegment")),
+        Dedent,
     )
 
 
@@ -663,12 +682,16 @@ class InsertStatementSegment(BaseSegment):
     match_grammar = Sequence(
         "INSERT",
         "INTO",
+        Indent,
         Ref("TableReferenceSegment"),
+        Dedent,
         OneOf(
             OptionallyBracketed(Ref("SelectableGrammar")),
             Sequence("DEFAULT", "VALUES"),
             Sequence(
+                Indent,
                 Ref("BracketedColumnReferenceListGrammar", optional=True),
+                Dedent,
                 OneOf(
                     Ref("ValuesClauseSegment"),
                     OptionallyBracketed(Ref("SelectableGrammar")),
@@ -962,4 +985,29 @@ class ShowStatementSegment(BaseSegment):
                 Sequence("LIKE", Ref("QuotedLiteralSegment"), optional=True),
             ),
         ),
+    )
+
+
+class UsingExternalFunctionSegment(BaseSegment):
+    """A query that declares one or more Athena UDFs before a query.
+
+    https://docs.aws.amazon.com/athena/latest/ug/querying-udf.html
+    """
+
+    type = "using_external_function_statement"
+    match_grammar = Sequence(
+        "USING",
+        Delimited(
+            Sequence(
+                "EXTERNAL",
+                "FUNCTION",
+                Ref("FunctionNameSegment"),
+                Ref("FunctionParameterListGrammar"),
+                "RETURNS",
+                Ref("DatatypeSegment"),
+                "LAMBDA",
+                Ref("QuotedLiteralSegment"),
+            ),
+        ),
+        Ref("SelectableGrammar"),
     )

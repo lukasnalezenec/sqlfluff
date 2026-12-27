@@ -11,7 +11,8 @@ tracking.
 https://stackoverflow.com/questions/49715881/how-to-pickle-inherited-exceptions
 """
 
-from typing import TYPE_CHECKING, Any, Optional, Union, cast
+import logging
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:  # pragma: no cover
     from sqlfluff.core.parser import BaseSegment, PositionMarker
@@ -28,15 +29,12 @@ SerializedObject = dict[str, Union[str, int, bool, list["SerializedObject"]]]
 
 
 def _extract_position(segment: Optional["BaseSegment"]) -> dict[str, int]:
-    """If a segment is present and is a literal, return it's source length."""
+    """Return the source span, including the source of templated segments."""
     if segment:
         position = segment.pos_marker
         assert position
-        if position.is_literal():
-            return position.to_source_dict()
-    # An empty location is an indicator of not being able to accurately
-    # represent the location.
-    return {}  # pragma: no cover
+        return position.to_source_dict()
+    return {}
 
 
 class SQLBaseError(ValueError):
@@ -170,9 +168,15 @@ class SQLTemplaterError(SQLBaseError):
 
 
 class SQLFluffSkipFile(RuntimeError):
-    """An error returned from a templater to skip a file."""
+    """Signal a skipped file and carry its logging preference back to the caller."""
 
-    pass
+    def __init__(self, *args: Any, warn: bool = True) -> None:
+        super().__init__(*args)
+        self.warn = warn
+
+    def log(self, logger: logging.Logger) -> None:
+        """Report the skip using the setting from the file that was skipped."""
+        logger.log(logging.WARNING if self.warn else logging.DEBUG, "%s", self)
 
 
 class SQLLexError(SQLBaseError):
@@ -314,10 +318,12 @@ class SQLLintError(SQLBaseError):
         ignore: bool = False,
         fatal: bool = False,
         warning: Optional[bool] = None,
+        defer_to_fix: bool = False,
     ) -> None:
         self.segment = segment
         self.rule = rule
         self.fixes = fixes or []
+        self.defer_to_fix = defer_to_fix
         super().__init__(
             description=description,
             pos=segment.pos_marker if segment else None,
@@ -329,8 +335,12 @@ class SQLLintError(SQLBaseError):
     def __reduce__(
         self,
     ) -> tuple[type["SQLLintError"], tuple[Any, ...]]:
-        """Prepare the SQLLintError for pickling."""
-        return type(self), (
+        """Prepare the SQLLintError for pickling.
+
+        `defer_to_fix` is only passed when it is set, so a subclass which
+        keeps the older seven argument `__init__` still unpickles.
+        """
+        args: tuple[Any, ...] = (
             self.description,
             self.segment,
             self.rule,
@@ -339,6 +349,9 @@ class SQLLintError(SQLBaseError):
             self.fatal,
             self.warning,
         )
+        if self.defer_to_fix:
+            args += (self.defer_to_fix,)
+        return type(self), args
 
     def to_dict(self) -> SerializedObject:
         """Return a dict of properties.
@@ -352,26 +365,6 @@ class SQLLintError(SQLBaseError):
             fixes=[fix.to_dict() for fix in self.fixes],
             **_extract_position(self.segment),
         )
-        # Edge case: If the base error doesn't have an end position
-        # but we only have one fix and it _does_. Then use use that in the
-        # overall fix.
-        _fixes = cast(list[SerializedObject], _base_dict.get("fixes", []))
-        if "end_line_pos" not in _base_dict and len(_fixes) == 1:
-            _fix = _fixes[0]
-            # If the mandatory keys match...
-            if (
-                _fix["start_line_no"] == _base_dict["start_line_no"]
-                and _fix["start_line_pos"] == _base_dict["start_line_pos"]
-            ):
-                # ...then hoist all the optional ones from the fix.
-                for key in [
-                    "start_file_pos",
-                    "end_line_no",
-                    "end_line_pos",
-                    "end_file_pos",
-                ]:
-                    _base_dict[key] = _fix[key]
-
         return _base_dict
 
     @property
@@ -424,6 +417,10 @@ class SQLLintError(SQLBaseError):
             len(self.fixes),
             self.description,
         )
+
+
+class _SQLRuleError(SQLLintError):
+    """An internal rule failure, retained even when its anchor is templated."""
 
 
 class SQLUnusedNoQaWarning(SQLBaseError):

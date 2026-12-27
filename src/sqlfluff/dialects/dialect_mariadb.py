@@ -3,6 +3,8 @@
 https://mariadb.com/kb/en/sql-statements-structure/
 """
 
+from dataclasses import replace
+
 from sqlfluff.core.dialects import load_raw_dialect
 from sqlfluff.core.parser import (
     AnyNumberOf,
@@ -12,13 +14,16 @@ from sqlfluff.core.parser import (
     Dedent,
     Delimited,
     Indent,
+    KeywordSegment,
     Matchable,
     OneOf,
     OptionallyDelimited,
     ParseMode,
     Ref,
     Sequence,
+    StringParser,
 )
+from sqlfluff.dialects import dialect_ansi as ansi
 from sqlfluff.dialects import dialect_mysql as mysql
 from sqlfluff.dialects.dialect_mariadb_keywords import (
     mariadb_reserved_keywords,
@@ -44,6 +49,45 @@ mariadb_dialect.sets("reserved_keywords").clear()
 mariadb_dialect.update_keywords_set_from_multiline_string(
     "reserved_keywords", mariadb_reserved_keywords
 )
+
+# MariaDB has no gb18030 character set, so `_gb18030'x'` is the column
+# `_gb18030` with an alias.
+# https://mariadb.com/docs/server/reference/data-types/string-data-types/character-sets/supported-character-sets-and-collations
+mariadb_dialect.sets("character_set_names").discard("GB18030")
+
+# The mariadb client differs from mysql's in two ways. A comment before a
+# command on the same line stops it being a command. And, apparently by
+# mistake, at the start of a statement `--` is a comment even with no space
+# after it (`--x`), though it isn't anywhere else.
+mariadb_dialect.client_commands = replace(
+    mysql.mysql_client_commands,
+    opaque_token_names=mysql.mysql_client_commands.opaque_token_names
+    - {"dollar_quote", "dollar_quote_opener"},
+    line_command_after_block_comment=False,
+    dash_dash_comment_at_statement_start=True,
+)
+
+# MariaDB has no dollar-quoted strings: `$` is only an identifier character, so
+# `$$` and `$a$` are names.
+mariadb_dialect.set_lexer_matchers(
+    [
+        matcher
+        for matcher in mariadb_dialect.get_lexer_matchers()
+        if matcher.name not in ("dollar_quote", "dollar_quote_opener")
+    ]
+)
+
+mariadb_dialect.add(
+    # A value in the LIMIT of GROUP_CONCAT and JSON_ARRAYAGG.
+    AggregateLimitValueGrammar=OneOf(
+        Ref("NumericLiteralSegment"),
+        Ref("ParameterSegment"),
+        # A routine variable. LocalVariableNameSegment accepts any word,
+        # reserved or not, so LIMIT's own ALL is excluded here explicitly.
+        Ref("LocalVariableNameSegment", exclude=Ref.keyword("ALL")),
+    ),
+)
+
 mariadb_dialect.replace(
     AddDropSystemVersioningGrammar=Sequence(
         OneOf("ADD", "DROP"),
@@ -51,7 +95,96 @@ mariadb_dialect.replace(
         "VERSIONING",
     ),
     TriggerOrReplaceGrammar=Sequence("OR", "REPLACE"),
+    AddPartitionIfNotExistsGrammar=Ref("IfNotExistsGrammar"),
+    # Extend key-part lists (UNIQUE / PRIMARY KEY) with the MariaDB
+    # application-time `WITHOUT OVERLAPS` modifier. The clause is optional, so
+    # previously valid key lists parse identically.
+    BracketedKeyPartListGrammar=Bracketed(
+        Delimited(
+            Sequence(
+                OneOf(
+                    Ref("ColumnReferenceSegment"),
+                    Sequence(
+                        Ref("ColumnReferenceSegment"),
+                        Ref("IndexColumnPrefixLengthSegment"),
+                    ),
+                    Bracketed(Ref("ExpressionSegment")),
+                ),
+                OneOf("ASC", "DESC", optional=True),
+                Sequence("WITHOUT", "OVERLAPS", optional=True),
+            ),
+        ),
+    ),
+    # Allow the MariaDB sequence value expressions `NEXT VALUE FOR seq` and
+    # `PREVIOUS VALUE FOR seq` anywhere an expression is valid (SELECT, VALUES).
+    # The dedicated segment is tried first so a leading NEXT/PREVIOUS is not
+    # consumed as a column reference.
+    Expression_C_Grammar=OneOf(
+        Ref("SequenceValueForSegment"),
+        mysql_dialect.get_grammar("Expression_C_Grammar"),
+    ),
+    # A column DEFAULT may use a sequence value expression, either bare
+    # (`DEFAULT NEXT VALUE FOR seq`) or bracketed (`DEFAULT (NEXT VALUE FOR
+    # seq)`) -- both are accepted by MariaDB. The base column-default grammar
+    # only allows literals/functions, so it does not cover this.
+    # MariaDB lets GROUP_CONCAT and JSON_ARRAYAGG end with a LIMIT clause:
+    # `GROUP_CONCAT(v ORDER BY v SEPARATOR ',' LIMIT 2)`. MySQL does not.
+    # https://mariadb.com/docs/server/reference/sql-functions/aggregate-functions/group_concat
+    AggregateLimitClauseGrammar=Ref("AggregateLimitClauseSegment"),
+    FunctionNameExclusionGrammar=mysql_dialect.get_grammar(
+        "FunctionNameExclusionGrammar"
+    ).copy(
+        insert=[Ref("JsonArrayaggFunctionNameSegment")],
+    ),
+    ColumnConstraintDefaultGrammar=OneOf(
+        Ref("SequenceValueForSegment"),
+        Bracketed(Ref("SequenceValueForSegment")),
+        mysql_dialect.get_grammar("ColumnConstraintDefaultGrammar"),
+    ),
+    # MariaDB gives function parameters the same form as procedure parameters,
+    # including a direction (IN, OUT or INOUT), which MySQL forbids on
+    # functions. The two-word IN OUT is Oracle mode only, so not accepted here.
+    # https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-function
+    FunctionParameterGrammar=Ref("ProcedureParameterGrammar"),
+    # A parameter may have a default value (`sp_opt_default`), used when the
+    # caller leaves it out. MySQL has no parameter defaults.
+    # https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-procedure
+    ProcedureParameterGrammar=mysql_dialect.get_grammar(
+        "ProcedureParameterGrammar"
+    ).copy(
+        insert=[Sequence("DEFAULT", Ref("ExpressionSegment"), optional=True)],
+    ),
 )
+
+mariadb_dialect.add(
+    # A user or a role (`user_or_role` in the server's grammar): any account
+    # reference, or CURRENT_ROLE. It belongs in DEFINER, GRANT and REVOKE
+    # lists, role grants and SHOW GRANTS FOR, not where a statement names a
+    # specific user account (CREATE USER, DROP USER, KILL USER), where
+    # CURRENT_ROLE can never work.
+    UserOrRoleGrammar=OneOf(
+        Ref("RoleReferenceSegment"),
+        Ref("CurrentRoleSegment"),
+    ),
+)
+
+
+class SequenceValueForSegment(BaseSegment):
+    """A MariaDB ``NEXT VALUE FOR`` / ``PREVIOUS VALUE FOR`` sequence expression.
+
+    ``NEXT VALUE FOR seq`` is equivalent to ``NEXTVAL(seq)`` and
+    ``PREVIOUS VALUE FOR seq`` to ``LASTVAL(seq)``.
+
+    https://mariadb.com/kb/en/sequence-overview/
+    """
+
+    type = "sequence_value_for_expression"
+    match_grammar: Matchable = Sequence(
+        OneOf("NEXT", "PREVIOUS"),
+        "VALUE",
+        "FOR",
+        Ref("SequenceReferenceSegment"),
+    )
 
 
 class ColumnConstraintSegment(mysql.ColumnConstraintSegment):
@@ -65,7 +198,191 @@ class ColumnConstraintSegment(mysql.ColumnConstraintSegment):
             Bracketed(Ref("ExpressionSegment")),
             OneOf("PERSISTENT", "STORED", "VIRTUAL", optional=True),
         ),
+        # System-versioned period columns:
+        #   col TIMESTAMP(6) GENERATED ALWAYS AS ROW {START|END}
+        # Here `GENERATED ALWAYS` is required (unlike the expression variant).
+        Sequence(
+            "GENERATED",
+            "ALWAYS",
+            "AS",
+            "ROW",
+            OneOf("START", "END"),
+        ),
     )
+
+
+class TemporalQuerySegment(BaseSegment):
+    """A ``FOR SYSTEM_TIME`` clause for querying system-versioned tables.
+
+    Fills the ANSI `TemporalQuerySegment` hook (``Nothing()`` by default), so the
+    clause sits right after the table and before any alias — the position MariaDB
+    documents. MySQL has no such clause, so this is confined to MariaDB.
+
+    https://mariadb.com/kb/en/system-versioned-tables/
+    """
+
+    type = "temporal_query"
+    match_grammar: Matchable = Sequence(
+        "FOR",
+        "SYSTEM_TIME",
+        OneOf(
+            "ALL",
+            Sequence("AS", "OF", Ref("ExpressionSegment")),
+            # `Expression_B_Grammar` for the lower bound stops the parse from
+            # swallowing the `AND` (same guard ANSI uses for BETWEEN).
+            Sequence(
+                "BETWEEN",
+                Ref("Expression_B_Grammar"),
+                "AND",
+                Ref("ExpressionSegment"),
+            ),
+            Sequence(
+                "FROM",
+                Ref("ExpressionSegment"),
+                "TO",
+                Ref("ExpressionSegment"),
+            ),
+        ),
+    )
+
+
+class ForPortionOfSegment(BaseSegment):
+    """A ``FOR PORTION OF`` clause for application-time period DML.
+
+    Used by `DELETE` and `UPDATE` on tables with an application-time period.
+    MariaDB-only.
+
+    https://mariadb.com/kb/en/application-time-periods/
+    """
+
+    type = "for_portion_of_clause"
+    match_grammar: Matchable = Sequence(
+        "FOR",
+        "PORTION",
+        "OF",
+        Ref("SingleIdentifierGrammar"),
+        "FROM",
+        Ref("ExpressionSegment"),
+        "TO",
+        Ref("ExpressionSegment"),
+    )
+
+
+class PeriodSegment(BaseSegment):
+    """A ``PERIOD FOR`` table element in `CREATE TABLE`.
+
+    Covers both the system-time period (``PERIOD FOR SYSTEM_TIME(...)``) and
+    application-time periods (``PERIOD FOR period_name(...)``). MariaDB-only.
+
+    https://mariadb.com/kb/en/system-versioned-tables/
+    https://mariadb.com/kb/en/application-time-periods/
+    """
+
+    type = "period_segment"
+    match_grammar: Matchable = Sequence(
+        "PERIOD",
+        "FOR",
+        OneOf("SYSTEM_TIME", Ref("SingleIdentifierGrammar")),
+        Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+    )
+
+
+class TableConstraintSegment(mysql.TableConstraintSegment):
+    """A table constraint, extended with the MariaDB ``PERIOD FOR`` element.
+
+    `CREATE TABLE` routes both table constraints and column definitions through
+    one `OneOf`, so adding `PeriodSegment` here lets `PERIOD FOR ...` appear as a
+    table element without recopying the whole `CREATE TABLE` grammar.
+    """
+
+    match_grammar = mysql.TableConstraintSegment.match_grammar.copy(
+        insert=[Ref("PeriodSegment")],
+    )
+
+
+class SystemTimePartitionSegment(BaseSegment):
+    """A ``PARTITION BY SYSTEM_TIME`` clause for system-versioned tables.
+
+    Rotates history rows into separate partitions, either by time
+    (``INTERVAL n unit``) or by size (``LIMIT n``), optionally automatically
+    (``AUTO``). MariaDB-only.
+
+    https://mariadb.com/kb/en/partitioning-and-system-versioning/
+    """
+
+    type = "system_time_partition"
+    match_grammar: Matchable = Sequence(
+        "PARTITION",
+        "BY",
+        "SYSTEM_TIME",
+        OneOf(
+            Sequence(
+                "INTERVAL",
+                Ref("NumericLiteralSegment"),
+                Ref("DatetimeUnitSegment"),
+                Sequence("STARTS", Ref("ExpressionSegment"), optional=True),
+            ),
+            Sequence("LIMIT", Ref("NumericLiteralSegment")),
+            optional=True,
+        ),
+        Ref.keyword("AUTO", optional=True),
+        Sequence("PARTITIONS", Ref("NumericLiteralSegment"), optional=True),
+        # Optional subpartitioning of the history partitions.
+        Sequence(
+            "SUBPARTITION",
+            "BY",
+            Ref.keyword("LINEAR", optional=True),
+            OneOf(
+                Sequence("HASH", Bracketed(Ref("ExpressionSegment"))),
+                Sequence("KEY", Bracketed(Delimited(Ref("ColumnReferenceSegment")))),
+            ),
+            Sequence("SUBPARTITIONS", Ref("NumericLiteralSegment"), optional=True),
+            optional=True,
+        ),
+        # Optional explicit partition list:
+        # (PARTITION p0 HISTORY, ..., PARTITION pn CURRENT)
+        Bracketed(
+            Delimited(
+                Sequence(
+                    "PARTITION",
+                    Ref("SingleIdentifierGrammar"),
+                    OneOf("HISTORY", "CURRENT"),
+                ),
+            ),
+            optional=True,
+        ),
+    )
+
+
+def _create_table_grammar_with_system_time() -> Sequence:
+    """Build the MariaDB `CREATE TABLE` grammar.
+
+    MySQL's `CREATE TABLE` gathers table options (``ENGINE=``,
+    ``WITH SYSTEM VERSIONING``, ``PARTITION BY HASH/KEY/RANGE/LIST``, ...) in a
+    single trailing ``AnyNumberOf``. ``PARTITION BY SYSTEM_TIME`` must be a
+    sibling alternative *inside* that block: appending it after the block does
+    not work, because the generic ``option = value`` alternative would greedily
+    consume ``PARTITION``/``BY``/``SYSTEM_TIME`` as bare option tokens first.
+    Inserting it as the first alternative lets the longest-match pick it up.
+    """
+    grammar = mysql.CreateTableStatementSegment.match_grammar.copy()
+    table_options = grammar._elements[-1].copy(
+        insert=[Ref("SystemTimePartitionSegment", optional=True)], at=0
+    )
+    grammar._elements = [*grammar._elements[:-1], table_options]
+    return grammar
+
+
+class CreateTableStatementSegment(mysql.CreateTableStatementSegment):
+    """`CREATE TABLE`, extended with MariaDB ``PARTITION BY SYSTEM_TIME``.
+
+    MySQL's own ``PARTITION BY`` (HASH/KEY/RANGE/LIST) is left unchanged; the
+    system-time partition clause is added as an additional alternative.
+
+    https://mariadb.com/kb/en/partitioning-and-system-versioning/
+    """
+
+    match_grammar = _create_table_grammar_with_system_time()
 
 
 class CreateUserStatementSegment(mysql.CreateUserStatementSegment):
@@ -89,34 +406,68 @@ class DeleteStatementSegment(BaseSegment):
     type = "delete_statement"
     match_grammar = Sequence(
         "DELETE",
-        Ref.keyword("LOW_PRIORITY", optional=True),
-        Ref.keyword("QUICK", optional=True),
-        Ref.keyword("IGNORE", optional=True),
         OneOf(
+            # System-versioned tables: purge history rows. Per the MariaDB docs
+            # this is a distinct form that does NOT take LOW_PRIORITY/QUICK/
+            # IGNORE, so it sits ahead of the standard branch (which owns those
+            # modifiers) rather than sharing them.
+            # DELETE HISTORY FROM tbl [PARTITION (...)]
+            #   [BEFORE SYSTEM_TIME [TIMESTAMP|TRANSACTION] expression]
+            # https://mariadb.com/kb/en/delete/
             Sequence(
+                "HISTORY",
                 "FROM",
-                Delimited(
-                    Ref("DeleteTargetTableSegment"),
-                    terminators=["USING"],
-                ),
-                Ref("DeleteUsingClauseSegment"),
-                Ref("WhereClauseSegment", optional=True),
-            ),
-            Sequence(
-                Delimited(
-                    Ref("DeleteTargetTableSegment"),
-                    terminators=["FROM"],
-                ),
-                Ref("FromClauseSegment"),
-                Ref("WhereClauseSegment", optional=True),
-            ),
-            Sequence(
-                Ref("FromClauseSegment"),
+                Indent,
+                Ref("TableReferenceSegment"),
                 Ref("SelectPartitionClauseSegment", optional=True),
-                Ref("WhereClauseSegment", optional=True),
-                Ref("OrderByClauseSegment", optional=True),
-                Ref("LimitClauseSegment", optional=True),
-                Ref("ReturningClauseSegment", optional=True),
+                Dedent,
+                Sequence(
+                    "BEFORE",
+                    "SYSTEM_TIME",
+                    OneOf("TIMESTAMP", "TRANSACTION", optional=True),
+                    Ref("ExpressionSegment"),
+                    optional=True,
+                ),
+            ),
+            # Standard DELETE, which alone carries the optional modifiers.
+            Sequence(
+                Ref.keyword("LOW_PRIORITY", optional=True),
+                Ref.keyword("QUICK", optional=True),
+                Ref.keyword("IGNORE", optional=True),
+                OneOf(
+                    Sequence(
+                        "FROM",
+                        Indent,
+                        Delimited(
+                            Ref("DeleteTargetTableSegment"),
+                            terminators=["USING"],
+                        ),
+                        Dedent,
+                        Ref("DeleteUsingClauseSegment"),
+                        Ref("WhereClauseSegment", optional=True),
+                    ),
+                    Sequence(
+                        Indent,
+                        Delimited(
+                            Ref("DeleteTargetTableSegment"),
+                            terminators=["FROM"],
+                        ),
+                        Dedent,
+                        Ref("FromClauseSegment"),
+                        Ref("WhereClauseSegment", optional=True),
+                    ),
+                    Sequence(
+                        Ref("FromClauseSegment"),
+                        # Application-time:
+                        # DELETE ... FOR PORTION OF period FROM x TO y
+                        Ref("ForPortionOfSegment", optional=True),
+                        Ref("SelectPartitionClauseSegment", optional=True),
+                        Ref("WhereClauseSegment", optional=True),
+                        Ref("OrderByClauseSegment", optional=True),
+                        Ref("LimitClauseSegment", optional=True),
+                        Ref("ReturningClauseSegment", optional=True),
+                    ),
+                ),
             ),
         ),
     )
@@ -238,6 +589,7 @@ class InsertStatementSegment(BaseSegment):
         ),
         Ref.keyword("IGNORE", optional=True),
         Ref.keyword("INTO", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
         Sequence(
             "PARTITION",
@@ -247,6 +599,7 @@ class InsertStatementSegment(BaseSegment):
             optional=True,
         ),
         Ref("BracketedColumnReferenceListGrammar", optional=True),
+        Dedent,
         OneOf(
             Ref("ValuesClauseSegment"),
             Ref("SetClauseListSegment"),
@@ -274,16 +627,22 @@ class ReplaceSegment(BaseSegment):
         "REPLACE",
         OneOf("LOW_PRIORITY", "DELAYED", optional=True),
         Sequence("INTO", optional=True),
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("SelectPartitionClauseSegment", optional=True),
+        Dedent,
         OneOf(
             Sequence(
+                Indent,
                 Ref("BracketedColumnReferenceListGrammar", optional=True),
+                Dedent,
                 Ref("ValuesClauseSegment"),
             ),
             Ref("SetClauseListSegment"),
             Sequence(
+                Indent,
                 Ref("BracketedColumnReferenceListGrammar", optional=True),
+                Dedent,
                 Ref("SelectStatementSegment"),
             ),
         ),
@@ -330,6 +689,10 @@ class SelectStatementSegment(mysql.SelectStatementSegment):
             Ref("LimitClauseSegment", optional=True),
             Ref("NamedWindowSegment", optional=True),
             Ref("IntoClauseSegment", optional=True),
+            # The locking clause follows ORDER BY and LIMIT, e.g.
+            # `SELECT ... LIMIT 1 FOR UPDATE`, and INTO may follow it.
+            Ref("ForClauseSegment", optional=True),
+            Ref("IntoClauseSegment", optional=True),
         ],
         terminators=[
             Ref("SetOperatorSegment"),
@@ -340,6 +703,37 @@ class SelectStatementSegment(mysql.SelectStatementSegment):
         # Overwrite the terminators, because we want to remove some from the
         # expression above.
         replace_terminators=True,
+    )
+
+
+class ForClauseSegment(mysql.ForClauseSegment):
+    """A locking clause: `FOR UPDATE` or `LOCK IN SHARE MODE`.
+
+    MariaDB allows `WAIT n`, `NOWAIT` or `SKIP LOCKED` after either form.
+    https://mariadb.com/kb/en/select/
+    """
+
+    match_grammar = OneOf(
+        Sequence(
+            OneOf(
+                Sequence("FOR", OneOf("UPDATE", "SHARE")),
+                Sequence("LOCK", "IN", "SHARE", "MODE"),
+            ),
+            Sequence(
+                "OF",
+                Indent,
+                Delimited(Ref("NakedIdentifierSegment")),
+                Dedent,
+                optional=True,
+            ),
+            OneOf(
+                "NOWAIT",
+                Sequence("WAIT", Ref("NumericLiteralSegment")),
+                Sequence("SKIP", "LOCKED"),
+                optional=True,
+            ),
+        ),
+        optional=True,
     )
 
 
@@ -429,7 +823,12 @@ class LockOptionSegment(BaseSegment):
 
 
 class WaitOptionSegment(BaseSegment):
-    """Wait option: WAIT n | NOWAIT."""
+    """Wait option: WAIT n | NOWAIT. MariaDB only.
+
+    Overrides the ``Nothing()`` placeholder declared in the MySQL dialect.
+    Shared by ``CREATE INDEX`` and ``LOCK TABLES`` so both reuse the
+    ``wait_option`` parse-tree node.
+    """
 
     type = "wait_option"
 
@@ -575,13 +974,18 @@ class AlterTableConstraintSegment(mysql.TableConstraintSegment):
 class AlterTableStatementSegment(mysql.AlterTableStatementSegment):
     """An `ALTER TABLE` statement.
 
-    Overriding MySQL to add MariaDB's ``IF [NOT] EXISTS`` conditional clauses on
-    the ``ADD`` / ``DROP`` / ``CHANGE`` / ``MODIFY`` / ``ALTER {INDEX|KEY}``
-    actions. The ``ADD`` index/constraint clauses pick up ``IF NOT EXISTS`` via
-    the ALTER-only `AlterTableConstraintSegment`; the remaining actions are
-    handled here. Every added clause is strictly optional, so previously valid
-    statements parse identically. MySQL does not support these clauses, so the
-    change is confined to the MariaDB dialect.
+    Overriding MySQL to add MariaDB extensions:
+    - Table-level ``IF EXISTS`` (between ``TABLE`` and table reference)
+    - Column-level ``IF [NOT] EXISTS`` on ``ADD`` / ``DROP`` / ``CHANGE`` /
+      ``MODIFY`` / ``ALTER {INDEX|KEY}`` actions (the ``ADD`` index/constraint
+      clauses pick up ``IF NOT EXISTS`` via the ALTER-only
+      `AlterTableConstraintSegment`; the remaining actions are handled here)
+    - Partition-level ``DROP PARTITION IF EXISTS`` with comma-separated name list
+      (``ADD PARTITION IF NOT EXISTS`` comes from `AddPartitionIfNotExistsGrammar`)
+
+    Every added clause is strictly optional, so previously valid statements parse
+    identically. MySQL does not support these clauses, so the change is confined
+    to the MariaDB dialect.
 
     https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table
     """
@@ -590,6 +994,7 @@ class AlterTableStatementSegment(mysql.AlterTableStatementSegment):
     match_grammar = Sequence(
         "ALTER",
         "TABLE",
+        Ref("IfExistsGrammar", optional=True),
         Ref("TableReferenceSegment"),
         Delimited(
             OneOf(
@@ -599,6 +1004,23 @@ class AlterTableStatementSegment(mysql.AlterTableStatementSegment):
                 Ref("AlterTableOnlineDDLOptionSegment"),
                 # Dialect-specific ALTER TABLE actions.
                 Ref("AddDropSystemVersioningGrammar"),
+                # Add an application-time period.
+                Sequence(
+                    "ADD",
+                    "PERIOD",
+                    Ref("IfNotExistsGrammar", optional=True),
+                    "FOR",
+                    Ref("SingleIdentifierGrammar"),
+                    Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                ),
+                # Drop an application-time period.
+                Sequence(
+                    "DROP",
+                    "PERIOD",
+                    Ref("IfExistsGrammar", optional=True),
+                    "FOR",
+                    Ref("SingleIdentifierGrammar"),
+                ),
                 # Add column
                 Sequence(
                     "ADD",
@@ -737,6 +1159,7 @@ class AlterTableStatementSegment(mysql.AlterTableStatementSegment):
                         # Rename column
                         Sequence(
                             "COLUMN",
+                            Ref("IfExistsGrammar", optional=True),
                             Ref("ColumnReferenceSegment"),
                             "TO",
                             Ref("ColumnReferenceSegment"),
@@ -755,44 +1178,81 @@ class AlterTableStatementSegment(mysql.AlterTableStatementSegment):
         ),
         Sequence(
             OneOf(
-                "ADD",
-                "DROP",
-                "DISCARD",
-                "IMPORT",
-                "TRUNCATE",
-                "COALESCE",
-                "REORGANIZE",
-                "EXCHANGE",
-                "ANALYZE",
-                "CHECK",
-                "OPTIMIZE",
-                "REBUILD",
-                "REPAIR",
-                "REMOVE",
-            ),
-            OneOf("PARTITION", "PARTITIONING"),
-            OneOf(
-                Ref("SingleIdentifierGrammar"),
-                Ref("NumericLiteralSegment"),
-                "ALL",
-                Bracketed(Delimited(Ref("ObjectReferenceSegment"))),
+                # MariaDB: DROP PARTITION [IF EXISTS] p1[, p2 ...]
+                # `IF EXISTS` is a MariaDB extension kept on the DROP verb only,
+                # so TRUNCATE/etc. do not pick it up. Only ``PARTITION`` is valid
+                # here (``DROP PARTITIONING`` is not MariaDB syntax; removing
+                # partitioning uses ``REMOVE PARTITIONING``).
+                Sequence(
+                    "DROP",
+                    "PARTITION",
+                    Ref("IfExistsGrammar", optional=True),
+                    Delimited(Ref("SingleIdentifierGrammar")),
+                ),
+                Ref("AlterTablePartitionDefinitionGrammar"),
+                # All other partition actions, as in MySQL.
+                Sequence(
+                    OneOf(
+                        "DISCARD",
+                        "IMPORT",
+                        "TRUNCATE",
+                        "COALESCE",
+                        "EXCHANGE",
+                        "ANALYZE",
+                        "CHECK",
+                        "OPTIMIZE",
+                        "REBUILD",
+                        "REPAIR",
+                    ),
+                    "PARTITION",
+                    OneOf(
+                        Delimited(Ref("SingleIdentifierGrammar")),
+                        Ref("NumericLiteralSegment"),
+                        "ALL",
+                        Bracketed(Delimited(Ref("ObjectReferenceSegment"))),
+                    ),
+                ),
             ),
             Ref.keyword("TABLESPACE", optional=True),
             Sequence(
                 "WITH",
                 "TABLE",
-                Ref("TableReference"),
-                OneOf("WITH", "WITHOUT"),
-                "VALIDATION",
-                optional=True,
-            ),
-            Sequence(
-                "INTO",
-                Bracketed(Delimited(Ref("ObjectReferenceSegment"))),
+                Ref("TableReferenceSegment"),
+                Sequence(
+                    OneOf("WITH", "WITHOUT"),
+                    "VALIDATION",
+                    optional=True,
+                ),
                 optional=True,
             ),
             optional=True,
         ),
+    )
+
+
+class CurrentRoleSegment(BaseSegment):
+    """`CURRENT_ROLE`, with or without brackets: the session's active role.
+
+    Typed like an account reference, as `CURRENT_USER` is.
+    https://mariadb.com/docs/server/reference/sql-functions/secondary-functions/information-functions/current_role
+    """
+
+    type = "role_reference"
+    match_grammar: Matchable = Sequence("CURRENT_ROLE", Bracketed(optional=True))
+
+
+class DefinerSegment(mysql.DefinerSegment):
+    """`DEFINER = user_or_role`.
+
+    As in MySQL, a user or a role is named like any account. MariaDB also
+    accepts CURRENT_ROLE here; in MySQL, CURRENT_ROLE() is only a function.
+    https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-procedure
+    """
+
+    match_grammar = Sequence(
+        "DEFINER",
+        Ref("EqualsSegment"),
+        Ref("UserOrRoleGrammar"),
     )
 
 
@@ -802,9 +1262,10 @@ class CreateProcedureStatementSegment(mysql.CreateProcedureStatementSegment):
     https://mariadb.com/docs/server/server-usage/stored-routines/stored-procedures/create-procedure
     """
 
+    # OR REPLACE comes straight after CREATE, before any DEFINER.
     match_grammar = mysql.CreateProcedureStatementSegment.match_grammar.copy(
         insert=[Ref("OrReplaceGrammar", optional=True)],
-        before=Ref("ProcedureKeywordSegment"),
+        before=Ref("DefinerSegment", optional=True),
     )
 
 
@@ -814,9 +1275,57 @@ class CreateFunctionStatementSegment(mysql.CreateFunctionStatementSegment):
     https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-function
     """
 
+    # OR REPLACE comes straight after CREATE, before any DEFINER; AGGREGATE
+    # comes just before FUNCTION.
     match_grammar = mysql.CreateFunctionStatementSegment.match_grammar.copy(
         insert=[Ref("OrReplaceGrammar", optional=True)],
+        before=Ref("DefinerSegment", optional=True),
+    ).copy(
+        insert=[Ref.keyword("AGGREGATE", optional=True)],
         before=Ref("FunctionKeywordSegment"),
+    )
+
+
+class CreateEventStatementSegment(mysql.CreateEventStatementSegment):
+    """A `CREATE EVENT` statement.
+
+    MariaDB adds `OR REPLACE`, straight after `CREATE`.
+    https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-event
+    """
+
+    match_grammar = mysql.CreateEventStatementSegment.match_grammar.copy(
+        insert=[Ref("OrReplaceGrammar", optional=True)],
+        before=Ref("DefinerSegment", optional=True),
+    )
+
+
+class CursorFetchSegment(mysql.CursorFetchSegment):
+    """A `FETCH` statement.
+
+    MariaDB adds `FETCH GROUP NEXT ROW`, which an aggregate function uses to
+    read its next row.
+    https://mariadb.com/docs/server/server-usage/stored-routines/stored-functions/stored-aggregate-functions
+    """
+
+    match_grammar = OneOf(
+        Sequence("FETCH", "GROUP", "NEXT", "ROW"),
+        mysql.CursorFetchSegment.match_grammar,
+    )
+
+
+class UpdateStatementSegment(mysql.UpdateStatementSegment):
+    """An `UPDATE` statement, extended with `FOR PORTION OF` (application-time).
+
+    ``UPDATE t FOR PORTION OF period FROM x TO y SET ...``. The clause is
+    optional, so previously valid UPDATE statements parse identically.
+    MariaDB-only.
+
+    https://mariadb.com/kb/en/application-time-periods/
+    """
+
+    match_grammar: Matchable = mysql.UpdateStatementSegment.match_grammar.copy(
+        insert=[Ref("ForPortionOfSegment", optional=True)],
+        before=Ref("SetClauseListSegment"),
     )
 
 
@@ -856,7 +1365,8 @@ class TableOptionsSegment(mysql.TableOptionsSegment):
                 Ref("EqualsSegment", optional=True),
                 OneOf(
                     Ref("QuotedLiteralSegment"),
-                    Ref("NakedIdentifierSegment"),
+                    Ref("CharacterSetSegment"),
+                    "BINARY",
                     "DEFAULT",
                 ),
             ),
@@ -1050,6 +1560,187 @@ class TableOptionsSegment(mysql.TableOptionsSegment):
                 "WITH",
                 "SYSTEM",
                 "VERSIONING",
+            ),
+        ),
+    )
+
+
+class DropIndexStatementSegment(mysql.DropIndexStatementSegment):
+    """A `DROP INDEX` statement.
+
+    Adds MariaDB's ``IF EXISTS`` clause between ``INDEX`` and the index name.
+    MySQL does not support it, so the change is confined to the MariaDB dialect.
+    https://mariadb.com/kb/en/drop-index/
+    """
+
+    match_grammar = mysql.DropIndexStatementSegment.match_grammar.copy(
+        insert=[Ref("IfExistsGrammar", optional=True)],
+        before=Ref("IndexReferenceSegment"),
+    )
+
+
+class CreateViewStatementSegment(mysql.CreateViewStatementSegment):
+    """A `CREATE VIEW` statement.
+
+    Adds MariaDB's ``IF NOT EXISTS`` clause after the ``VIEW`` keyword. MySQL
+    does not support it, so the change is confined to the MariaDB dialect.
+    https://mariadb.com/kb/en/create-view/
+    """
+
+    match_grammar = mysql.CreateViewStatementSegment.match_grammar.copy(
+        insert=[Ref("IfNotExistsGrammar", optional=True)],
+        before=Ref("TableReferenceSegment"),
+    )
+
+
+class CreateSequenceStatementSegment(ansi.CreateSequenceStatementSegment):
+    """A `CREATE SEQUENCE` statement.
+
+    Adds MariaDB's ``IF NOT EXISTS`` clause. MySQL/ANSI do not support it, so
+    the change is confined to the MariaDB dialect.
+    https://mariadb.com/kb/en/create-sequence/
+    """
+
+    match_grammar = Sequence(
+        "CREATE",
+        "SEQUENCE",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("SequenceReferenceSegment"),
+        AnyNumberOf(Ref("CreateSequenceOptionsSegment"), optional=True),
+    )
+
+
+class AlterSequenceStatementSegment(ansi.AlterSequenceStatementSegment):
+    """An `ALTER SEQUENCE` statement.
+
+    Adds MariaDB's ``IF EXISTS`` clause. MariaDB only.
+    https://mariadb.com/kb/en/alter-sequence/
+    """
+
+    match_grammar = Sequence(
+        "ALTER",
+        "SEQUENCE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("SequenceReferenceSegment"),
+        AnyNumberOf(Ref("AlterSequenceOptionsSegment")),
+    )
+
+
+class DropSequenceStatementSegment(ansi.DropSequenceStatementSegment):
+    """A `DROP SEQUENCE` statement.
+
+    Adds MariaDB's ``IF EXISTS`` clause and comma-separated name list.
+    MariaDB only.
+    https://mariadb.com/kb/en/drop-sequence/
+    """
+
+    match_grammar = Sequence(
+        "DROP",
+        "SEQUENCE",
+        Ref("IfExistsGrammar", optional=True),
+        Delimited(Ref("SequenceReferenceSegment")),
+    )
+
+
+class FunctionSegment(mysql.FunctionSegment):
+    """A scalar or aggregate function, with MariaDB's JSON_ARRAYAGG."""
+
+    match_grammar = mysql.FunctionSegment.match_grammar.copy(
+        insert=[
+            Sequence(
+                Ref("JsonArrayaggFunctionNameSegment"),
+                Ref("JsonArrayaggFunctionContentsSegment"),
+                # The parser accepts OVER here, although MariaDB cannot execute
+                # JSON_ARRAYAGG as a window function yet.
+                Ref("OverClauseSegment", optional=True),
+            ),
+        ],
+        at=0,
+    )
+
+
+class AggregateLimitClauseSegment(BaseSegment):
+    """The LIMIT clause of GROUP_CONCAT and JSON_ARRAYAGG.
+
+    LIMIT {[offset,] row_count | row_count OFFSET offset}
+
+    Narrower than a query's LIMIT: each value is a number, a `?` placeholder
+    or a routine variable, never an expression or ALL.
+    """
+
+    type = "limit_clause"
+    match_grammar: Matchable = Sequence(
+        "LIMIT",
+        Ref("AggregateLimitValueGrammar"),
+        OneOf(
+            Sequence(Ref("CommaSegment"), Ref("AggregateLimitValueGrammar")),
+            Sequence("OFFSET", Ref("AggregateLimitValueGrammar")),
+            optional=True,
+        ),
+    )
+
+
+class JsonArrayaggFunctionNameSegment(BaseSegment):
+    """JSON_ARRAYAGG function name segment.
+
+    Need to specify as type function_name so that linting rules identify it properly.
+    """
+
+    type = "function_name"
+    match_grammar: Matchable = StringParser(
+        "JSON_ARRAYAGG", KeywordSegment, type="function_name_identifier"
+    )
+
+
+class JsonArrayaggFunctionContentsSegment(BaseSegment):
+    """JSON_ARRAYAGG function contents.
+
+    JSON_ARRAYAGG([DISTINCT] expr [ORDER BY ...] [LIMIT ...])
+
+    https://mariadb.com/docs/server/reference/sql-functions/special-functions/json-functions/json_arrayagg
+    """
+
+    type = "function_contents"
+    match_grammar: Matchable = Bracketed(
+        Ref.keyword("DISTINCT", optional=True),
+        Ref("ExpressionSegment"),
+        Ref("AggregateOrderByClause", optional=True),
+        Ref("AggregateLimitClauseGrammar", optional=True),
+    )
+
+
+class ShutdownStatementSegment(mysql.ShutdownStatementSegment):
+    """A `SHUTDOWN` statement with MariaDB's optional replica wait clause.
+
+    https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/shutdown
+    """
+
+    match_grammar: Matchable = Sequence(
+        "SHUTDOWN",
+        Sequence("WAIT", "FOR", "ALL", OneOf("REPLICAS", "SLAVES"), optional=True),
+    )
+
+
+class KillStatementSegment(mysql.KillStatementSegment):
+    """A `KILL` statement, with MariaDB's additional forms.
+
+    Adds ``HARD``/``SOFT``, ``QUERY ID`` and ``USER``. MariaDB only.
+    ``CONNECTION`` or ``QUERY`` may also precede ``USER``: the server accepts
+    ``KILL QUERY USER 'u'@'h'``, although the documented syntax omits it.
+    https://mariadb.com/kb/en/kill/
+    """
+
+    match_grammar: Matchable = Sequence(
+        "KILL",
+        OneOf("HARD", "SOFT", optional=True),
+        OneOf(
+            Sequence("QUERY", "ID", Ref("ExpressionSegment")),
+            Sequence(
+                OneOf("CONNECTION", "QUERY", optional=True),
+                OneOf(
+                    Sequence("USER", Ref("RoleReferenceSegment")),
+                    Ref("ExpressionSegment"),
+                ),
             ),
         ),
     )

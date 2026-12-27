@@ -7,15 +7,17 @@ from collections.abc import Callable
 from typing import Optional, Union
 
 from sqlfluff.core.dialects import dialect_selector
+from sqlfluff.core.parser.client_commands import ArgumentKind, BufferAction
 from sqlfluff.core.parser.lexer import LexerType
 
 
 def generate_use():
     """Generates the `use` statements."""
-    print("use once_cell::sync::Lazy;")
+    print("use std::sync::LazyLock;")
     print("use sqlfluffrs_types::{LexMatcher, LexMatcherConfig};")
     print("use sqlfluffrs_types::{Token, RegexModeGroup};")
     print("use sqlfluffrs_types::token::CaseFold;")
+    print("use sqlfluffrs_types::{BracketPairEntry, BracketPairSet};")
 
 
 def segment_to_token_name(s: str):
@@ -31,7 +33,7 @@ def generate_lexer(dialect: str):
     loaded_dialect = dialect_selector(dialect)
     print(
         f"pub static {dialect.upper()}_LEXERS:"
-        " Lazy<Vec<LexMatcher>> = Lazy::new(|| {"
+        " LazyLock<Vec<LexMatcher>> = LazyLock::new(|| {"
         " vec!["
     )
     for matcher in loaded_dialect.get_lexer_matchers():
@@ -39,12 +41,113 @@ def generate_lexer(dialect: str):
     print("]});")
 
 
+def _rust_str(value: str) -> str:
+    """A Rust string literal for `value`, which must be printable ASCII."""
+    assert value.isascii() and value.isprintable(), value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _rust_option_str(value: Optional[str]) -> str:
+    return "None" if value is None else f"Some({_rust_str(value)})"
+
+
+def generate_client_commands(dialect: str):
+    """Generate the dialect's client command rules, if it has any.
+
+    See `sqlfluff.core.parser.client_commands`.
+    """
+    rules = dialect_selector(dialect).client_commands
+    name = f"{dialect.upper()}_CLIENT_COMMANDS"
+    rules_type = "sqlfluffrs_types::ClientCommandRules"
+    client_commands = "sqlfluffrs_types::client_commands"
+    if rules is None:
+        print(f"pub static {name}: Option<{rules_type}> = None;")
+        return
+    arguments = {
+        ArgumentKind.DELIMITER: f"{client_commands}::ArgumentKind::Delimiter",
+        ArgumentKind.FILE_NAME: f"{client_commands}::ArgumentKind::FileName",
+    }
+    buffers = {
+        BufferAction.KEEP: f"{client_commands}::BufferAction::Keep",
+        BufferAction.END: f"{client_commands}::BufferAction::End",
+        BufferAction.DISCARD: f"{client_commands}::BufferAction::Discard",
+    }
+    print(f"pub static {name}: Option<{rules_type}> = Some({rules_type} {{")
+    print("    long_commands: &[")
+    for long in rules.long_commands:
+        print(
+            f"        {client_commands}::LongClientCommand {{"
+            f" name: {_rust_str(long.name)},"
+            f" argument: {arguments[long.argument]} }},"
+        )
+    print("    ],")
+    print("    short_commands: &[")
+    for short in rules.short_commands:
+        argument = (
+            "None" if short.argument is None else f"Some({arguments[short.argument]})"
+        )
+        print(
+            f"        {client_commands}::ShortClientCommand {{"
+            f" text: {_rust_str(short.text)},"
+            f" buffer_action: {buffers[short.buffer_action]},"
+            f" argument: {argument} }},"
+        )
+    print("    ],")
+    opaque = ", ".join(_rust_str(n) for n in sorted(rules.opaque_token_names))
+    print(f"    opaque_token_names: &[{opaque}],")
+    after_comment = str(rules.line_command_after_block_comment).lower()
+    print(f"    line_command_after_block_comment: {after_comment},")
+    dash_dash = str(rules.dash_dash_comment_at_statement_start).lower()
+    print(f"    dash_dash_comment_at_statement_start: {dash_dash},")
+    marker = _rust_option_str(rules.collected_line_marker)
+    print(f"    collected_line_marker: {marker},")
+    print(f"    default_delimiter: {_rust_str(rules.default_delimiter)},")
+    limit = rules.max_delimiter_bytes
+    print(f"    max_delimiter_bytes: {'None' if limit is None else f'Some({limit})'},")
+    print("});")
+
+
+def generate_bracket_pairs(dialect: str):
+    """Generate the dialect's BracketPairEntry set.
+
+    Used by the Rust lexer/parser for bracket matching, stray-closing-bracket
+    detection, and Anything-grammar bracket recursion. `persists` is whether
+    the matched span is kept as a structured `bracketed` node vs flattened
+    to raw siblings.
+    """
+    loaded_dialect = dialect_selector(dialect)
+    print(
+        f"pub static {dialect.upper()}_BRACKET_PAIRS:"
+        " LazyLock<BracketPairSet>"
+        " = LazyLock::new(|| { BracketPairSet(vec!["
+    )
+    for _bracket_type, start_ref, end_ref, persists in sorted(
+        loaded_dialect.bracket_sets("bracket_pairs")
+    ):
+        start_seg = loaded_dialect.ref(start_ref)
+        end_seg = loaded_dialect.ref(end_ref)
+        start_template = start_seg.template
+        end_template = end_seg.template
+        # The segment type the parser assigns to the matched bracket, e.g.
+        # "start_bracket" / "start_exclude_bracket" (matches Python's
+        # StartBracketSegment / StartExcludeBracketSegment instance_types).
+        start_type = (start_seg._instance_types or (start_seg.raw_class.type,))[0]
+        end_type = (end_seg._instance_types or (end_seg.raw_class.type,))[0]
+        print(
+            f'    BracketPairEntry {{ open: "{start_template}", '
+            f'close: "{end_template}", start_type: "{start_type}", '
+            f'end_type: "{end_type}", persists: {str(bool(persists)).lower()} }},'
+        )
+    print("]) });")
+
+
 def generate_reserved_keyword_list(dialect: str):
     """Generate the keywords for a dialects."""
     loaded_dialect = dialect_selector(dialect)
     print(
         f"pub static {dialect.upper()}_KEYWORDS:"
-        " Lazy<Vec<String>> = Lazy::new(|| {"
+        " LazyLock<Vec<String>> = LazyLock::new(|| {"
         " vec!["
     )
     for kw in sorted(loaded_dialect.sets("reserved_keywords")):
@@ -141,7 +244,15 @@ def _as_rust_lexer_matcher(lexer_matcher: LexerType, dialect: str, is_subdivide=
 
     if lexer_class == "StringLexer":
         rust_fn = "string_lexer"
-        template = f'"{lexer_matcher.template}"'
+        # Escape controls too: Rust source normalizes literal CRLF to LF.
+        template = lexer_matcher.template.translate(
+            {
+                **{char: rf"\u{{{char:x}}}" for char in (*range(0x20), 0x7F)},
+                ord("\\"): r"\\",
+                ord('"'): r"\"",
+            }
+        )
+        template = f'"{template}"'
         fallback = ""
         is_match_valid = ""
     elif lexer_class == "RegexLexer":
@@ -172,27 +283,23 @@ def _as_rust_lexer_matcher(lexer_matcher: LexerType, dialect: str, is_subdivide=
             )
 
     if escape_replacements:
-        escape_replacement = escape_replacements[0]
-        escape_replacement = (
-            f'r#"{escape_replacement[0]}"#',
-            f'r#"{escape_replacement[1]}"#',
-        )
-        if escape_replacement[0] == r'r#"\[{2}([^[\\]|\\.)*\]{2}"#':
-            escape_replacement = (
-                r'r#"\[{2}([^\[\\]|\\.)*\]{2}"#',
-                escape_replacement[1],
-            )
-        if escape_replacement[1] == r'r#"\[{2}([^[\\]|\\.)*\]{2}"#':
-            escape_replacement = (
-                escape_replacement[0],
-                r'r#"\[{2}([^\[\\]|\\.)*\]{2}"#',
-            )
-        escape_replacement = (
-            f"Some(({escape_replacement[0]}.to_string(),"
-            f" {escape_replacement[1]}.to_string()))"
+        # Plural: emit every pair, not just the first - Python applies each
+        # escape_replacements pair in order (RawSegment._get_normalized_value,
+        # segments/raw.py), so dropping any but the first silently changes what
+        # a token normalizes to on the Rust side.
+        rust_pairs = []
+        for pattern, replacement in escape_replacements:
+            pattern, replacement = f'r#"{pattern}"#', f'r#"{replacement}"#'
+            if pattern == r'r#"\[{2}([^[\\]|\\.)*\]{2}"#':
+                pattern = r'r#"\[{2}([^\[\\]|\\.)*\]{2}"#'
+            if replacement == r'r#"\[{2}([^[\\]|\\.)*\]{2}"#':
+                replacement = r'r#"\[{2}([^\[\\]|\\.)*\]{2}"#'
+            rust_pairs.append(f"({pattern}.to_string(), {replacement}.to_string())")
+        escape_replacements_rust = (
+            "Some(std::sync::Arc::new(vec![" + ", ".join(rust_pairs) + "]))"
         )
     else:
-        escape_replacement = None
+        escape_replacements_rust = None
 
     # TokenGenerator is `fn(String, PositionMarker, TokenConfig) -> Token`, which
     # every `Token::{kind}_token` constructor already matches directly.
@@ -204,7 +311,7 @@ def _as_rust_lexer_matcher(lexer_matcher: LexerType, dialect: str, is_subdivide=
         trim_start: {trim_start},
         trim_chars: {trim_chars},
         quoted_value: {quoted_value},
-        escape_replacements: {escape_replacement},
+        escape_replacements: {escape_replacements_rust},
         casefold: {casefold_rust},
         kwarg_type: {kwarg_type},
     }}"""
@@ -249,5 +356,9 @@ if __name__ == "__main__":
     generate_reserved_keyword_list(args.dialect)
     print()
     generate_lexer(args.dialect)
+    print()
+    generate_bracket_pairs(args.dialect)
+    print()
+    generate_client_commands(args.dialect)
     print()
     generate_extract_nested_block_comments(args.dialect)

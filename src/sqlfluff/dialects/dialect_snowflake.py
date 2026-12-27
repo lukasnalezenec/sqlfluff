@@ -171,6 +171,7 @@ snowflake_dialect.sets("warehouse_types").update(
     [
         "STANDARD",
         "SNOWPARK-OPTIMIZED",
+        "ADAPTIVE",
     ],
 )
 
@@ -225,7 +226,7 @@ snowflake_dialect.sets("warehouse_scaling_policies").update(
 
 snowflake_dialect.sets("refreshmode_types").clear()
 snowflake_dialect.sets("refreshmode_types").update(
-    ["AUTO", "FULL", "INCREMENTAL"],
+    ["ADAPTIVE", "AUTO", "CUSTOM_INCREMENTAL", "FULL", "INCREMENTAL"],
 )
 
 snowflake_dialect.sets("initialize_types").clear()
@@ -233,7 +234,151 @@ snowflake_dialect.sets("initialize_types").update(
     ["ON_CREATE", "ON_SCHEDULE"],
 )
 
+snowflake_dialect.sets("data_metric_schedule_types").clear()
+snowflake_dialect.sets("data_metric_schedule_types").update(
+    ["TRIGGER_ON_CHANGES"],
+)
+
 snowflake_dialect.add(
+    # Pipe properties shared by CREATE PIPE and DEFINE PIPE
+    # https://docs.snowflake.com/en/sql-reference/sql/create-pipe
+    PipePropertiesGrammar=Sequence(
+        Sequence(
+            "AUTO_INGEST",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
+            optional=True,
+        ),
+        Sequence(
+            "ERROR_INTEGRATION",
+            Ref("EqualsSegment"),
+            Ref("ObjectReferenceSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "AWS_SNS_TOPIC",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "INTEGRATION",
+            Ref("EqualsSegment"),
+            OneOf(
+                Ref("QuotedLiteralSegment"),
+                Ref("ObjectReferenceSegment"),
+            ),
+            optional=True,
+        ),
+    ),
+    # Per-cloud external stage parameter blocks (cloud parameters plus the
+    # matching directory-table options), shared by CREATE STAGE and
+    # DEFINE STAGE so the two grammars cannot drift.
+    S3ExternalStageOptionsGrammar=Sequence(
+        Ref("S3ExternalStageParameters", optional=True),
+        Sequence(
+            "DIRECTORY",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Sequence(
+                    "ENABLE",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                ),
+                Sequence(
+                    "AUTO_REFRESH",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                    optional=True,
+                ),
+            ),
+            optional=True,
+        ),
+    ),
+    GCSExternalStageOptionsGrammar=Sequence(
+        Ref("GCSExternalStageParameters", optional=True),
+        Sequence(
+            "DIRECTORY",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Sequence(
+                    "ENABLE",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                ),
+                Sequence(
+                    "AUTO_REFRESH",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                    optional=True,
+                ),
+                Sequence(
+                    "NOTIFICATION_INTEGRATION",
+                    Ref("EqualsSegment"),
+                    OneOf(
+                        Ref("NakedIdentifierSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    optional=True,
+                ),
+            ),
+            optional=True,
+        ),
+    ),
+    AzureBlobStorageExternalStageOptionsGrammar=Sequence(
+        Ref("AzureBlobStorageExternalStageParameters", optional=True),
+        Sequence(
+            "DIRECTORY",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Sequence(
+                    "ENABLE",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                ),
+                Sequence(
+                    "AUTO_REFRESH",
+                    Ref("EqualsSegment"),
+                    Ref("BooleanLiteralGrammar"),
+                    optional=True,
+                ),
+                Sequence(
+                    "NOTIFICATION_INTEGRATION",
+                    Ref("EqualsSegment"),
+                    OneOf(
+                        Ref("NakedIdentifierSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    optional=True,
+                ),
+            ),
+            optional=True,
+        ),
+    ),
+    # WORKLOAD_IDENTITY property shared by CREATE USER and ALTER USER,
+    # for workload identity federation. TYPE is required.
+    # https://docs.snowflake.com/en/user-guide/workload-identity-federation
+    WorkloadIdentityPropertyGrammar=Sequence(
+        "WORKLOAD_IDENTITY",
+        Ref("EqualsSegment"),
+        Bracketed(
+            Sequence(
+                "TYPE",
+                Ref("EqualsSegment"),
+                OneOf("AWS", "AZURE", "GCP", "OIDC"),
+            ),
+            AnySetOf(
+                Sequence("ARN", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+                Sequence("ISSUER", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+                Sequence("SUBJECT", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+                Sequence(
+                    "OIDC_AUDIENCE_LIST",
+                    Ref("EqualsSegment"),
+                    Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+                ),
+            ),
+        ),
+    ),
     # In snowflake, these are case sensitive even though they're not quoted
     # so they need a different `name` and `type` so they're not picked up
     # by other rules.
@@ -307,6 +452,12 @@ snowflake_dialect.add(
             type="warehouse_size",
         ),
     ),
+    # https://docs.snowflake.com/en/sql-reference/sql/create-warehouse
+    WarehouseGeneration=MultiStringParser(
+        ["'1'", "'2'"],
+        CodeSegment,
+        type="warehouse_generation",
+    ),
     WarehouseSize=OneOf(
         MultiStringParser(
             [
@@ -352,6 +503,56 @@ snowflake_dialect.add(
             type="initialize_type",
         )
     ),
+    # DCM projects set this inline in a definition, where the schedule may
+    # also be the bare `TRIGGER_ON_CHANGES` keyword.
+    # https://docs.snowflake.com/en/user-guide/dcm-projects/dcm-projects-supported-entities
+    DataMetricScheduleGrammar=Sequence(
+        "DATA_METRIC_SCHEDULE",
+        Ref("EqualsSegment"),
+        OneOf(
+            Ref("QuotedLiteralSegment"),
+            MultiStringParser(
+                snowflake_dialect.sets("data_metric_schedule_types"),
+                KeywordSegment,
+            ),
+        ),
+    ),
+    # EXECUTE AS USER <user_name>
+    #   [ USE SECONDARY ROLES { ALL | NONE | <role_name> [ , ... ] } ]
+    # https://docs.snowflake.com/en/sql-reference/sql/create-dynamic-table
+    ExecuteAsUserGrammar=Sequence(
+        "EXECUTE",
+        "AS",
+        "USER",
+        Ref("ObjectReferenceSegment"),
+        Sequence(
+            "USE",
+            "SECONDARY",
+            "ROLES",
+            OneOf(
+                "ALL",
+                "NONE",
+                Delimited(Ref("RoleReferenceSegment")),
+            ),
+            optional=True,
+        ),
+    ),
+    FrozenWhereGrammar=Sequence(
+        "FROZEN",
+        "WHERE",
+        Bracketed(Ref("ExpressionSegment")),
+    ),
+    # CREATE/ALTER TASK parameters whose value is an identifier rather than a
+    # literal, so they are not covered by the generic <param> = <value> rule.
+    # https://docs.snowflake.com/en/sql-reference/sql/create-task
+    TaskIdentifierValuedParameterGrammar=Sequence(
+        OneOf("ERROR_INTEGRATION", "SUCCESS_INTEGRATION", "FINALIZE"),
+        Ref("EqualsSegment"),
+        OneOf(
+            Ref("ObjectReferenceSegment"),
+            Ref("QuotedLiteralSegment"),
+        ),
+    ),
     CompressionType=OneOf(
         MultiStringParser(
             snowflake_dialect.sets("compression_types"),
@@ -363,7 +564,7 @@ snowflake_dialect.add(
                 f"'{compression}'"
                 for compression in snowflake_dialect.sets("compression_types")
             ],
-            KeywordSegment,
+            CodeSegment,
             type="compression_type",
         ),
     ),
@@ -380,7 +581,7 @@ snowflake_dialect.add(
                     "warehouse_scaling_policies"
                 )
             ],
-            KeywordSegment,
+            CodeSegment,
             type="scaling_policy",
         ),
     ),
@@ -424,6 +625,14 @@ snowflake_dialect.add(
         type="udf_body",
         trim_chars=("$",),
     ),
+    # Generic dollar-quoted string literal (e.g. the YAML specification body
+    # of CREATE MCP SERVER)
+    DollarQuotedLiteralSegment=TypedParser(
+        "dollar_quote",
+        CodeSegment,
+        type="dollar_quoted_literal",
+        trim_chars=("$",),
+    ),
     StagePath=RegexParser(
         r"(?:@[^\s;)]+|'@[^']+')",
         IdentifierSegment,
@@ -431,7 +640,7 @@ snowflake_dialect.add(
     ),
     S3Path=RegexParser(
         # https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html
-        r"'s3://.*'",
+        r"'s3(?:china|gov)?://.*'",
         CodeSegment,
         type="bucket_path",
     ),
@@ -497,6 +706,8 @@ snowflake_dialect.add(
     ),
     GroupByContentsGrammar=Delimited(
         OneOf(
+            Ref("GroupingSetsClauseSegment"),
+            Ref("CubeRollupClauseSegment"),
             Ref("ColumnReferenceSegment"),
             # Can `GROUP BY 1`
             Ref("NumericLiteralSegment"),
@@ -516,6 +727,38 @@ snowflake_dialect.add(
     DynamicTableTargetLagSegment=OneOf(
         Ref("DynamicTableLagIntervalSegment"),
         "DOWNSTREAM",
+    ),
+    # The TABLE( ... ) argument type of data metric functions as accepted in
+    # the signature positions (ALTER / DROP / GRANT), where columns may be
+    # given as datatypes only.
+    # https://docs.snowflake.com/en/sql-reference/sql/drop-function
+    DataMetricFunctionTableTypeGrammar=Sequence(
+        "TABLE",
+        Bracketed(
+            Delimited(
+                OneOf(
+                    Sequence(
+                        Ref("ParameterNameSegment"),
+                        Ref("DatatypeSegment"),
+                    ),
+                    Ref("DatatypeSegment"),
+                ),
+            ),
+        ),
+    ),
+    # The TABLE( ... ) argument type as written in CREATE DATA METRIC
+    # FUNCTION, where every column must be named.
+    # https://docs.snowflake.com/en/sql-reference/sql/create-data-metric-function
+    DataMetricFunctionNamedTableTypeGrammar=Sequence(
+        "TABLE",
+        Bracketed(
+            Delimited(
+                Sequence(
+                    Ref("ParameterNameSegment"),
+                    Ref("DatatypeSegment"),
+                ),
+            ),
+        ),
     ),
     StartExcludeBracketSegment=StringParser(
         "{-", SymbolSegment, type="start_exclude_bracket"
@@ -561,33 +804,23 @@ snowflake_dialect.add(
         Ref("PatternQuantifierGrammar", optional=True),
         allow_gaps=False,
     ),
+    # One or more `|`-delimited alternatives, each a concatenation of one or
+    # more operators, like `A B+ | C`.
+    PatternAlternativesGrammar=Delimited(
+        AnyNumberOf(Ref("PatternOperatorGrammar"), min_times=1),
+        delimiter=Ref("BitwiseOrSegment"),
+    ),
     PatternOperatorGrammar=OneOf(
         Ref("PatternSymbolGrammar"),
         Sequence(
             OneOf(
                 Bracketed(
-                    OneOf(
-                        AnyNumberOf(
-                            Ref("PatternOperatorGrammar"),
-                        ),
-                        Delimited(
-                            Ref("PatternOperatorGrammar"),
-                            delimiter=Ref("BitwiseOrSegment"),
-                        ),
-                    ),
+                    Ref("PatternAlternativesGrammar"),
                     bracket_type="exclude",
                     bracket_pairs_set="bracket_pairs",
                 ),
                 Bracketed(
-                    OneOf(
-                        AnyNumberOf(
-                            Ref("PatternOperatorGrammar"),
-                        ),
-                        Delimited(
-                            Ref("PatternOperatorGrammar"),
-                            delimiter=Ref("BitwiseOrSegment"),
-                        ),
-                    ),
+                    Ref("PatternAlternativesGrammar"),
                 ),
                 Sequence(
                     "PERMUTE",
@@ -660,22 +893,286 @@ snowflake_dialect.add(
         ),
     ),
     AlterOrReplaceGrammar=OneOf(Sequence("OR", "ALTER"), Ref("OrReplaceGrammar")),
-    SearchMethodGrammar=OneOf("GEO", "SUBSTRING", "EQUALITY"),
+    SearchMethodGrammar=OneOf("GEO", "SUBSTRING", "EQUALITY", "FULL_TEXT"),
     SearchMethodWithTargetGrammar=Sequence(
         Ref("SearchMethodGrammar"),
         Bracketed(
             OneOf(
                 Delimited(
-                    Sequence(
-                        Ref("ColumnReferenceSegment"),
-                        AnyNumberOf(Ref("AccessorGrammar")),
-                    )
+                    OneOf(
+                        # FULL_TEXT accepts an optional analyzer, e.g.
+                        # FULL_TEXT(col1, ANALYZER => 'ENTITY_ANALYZER')
+                        Sequence(
+                            "ANALYZER",
+                            Ref("ParameterAssignerSegment"),
+                            Ref("QuotedLiteralSegment"),
+                        ),
+                        Sequence(
+                            Ref("ColumnReferenceSegment"),
+                            AnyNumberOf(Ref("AccessorGrammar")),
+                        ),
+                    ),
                 ),
                 Ref("StarSegment"),
-            )
+            ),
         ),
     ),
     PurposeGrammar=OneOf("STEWARD", "SUPPORT", "ACCESS_APPROVAL"),
+    # The optional label a Snowflake Scripting loop can be closed with, and
+    # which BREAK and CONTINUE can target.
+    # https://docs.snowflake.com/en/developer-guide/snowflake-scripting/loops
+    ScriptingLoopLabelGrammar=Ref("NakedIdentifierSegment"),
+    # The option list shared by CREATE PROCEDURE and the anonymous
+    # procedures introduced by WITH ... AS PROCEDURE ... CALL.
+    ProcedureDefinitionOptionsGrammar=AnySetOf(
+        Sequence(Ref.keyword("NOT", optional=True), "NULL", optional=True),
+        Sequence(
+            "LANGUAGE",
+            OneOf(
+                "JAVA",
+                "JAVASCRIPT",
+                "PYTHON",
+                "SCALA",
+                "SQL",
+            ),
+            optional=True,
+        ),
+        OneOf(
+            Sequence("CALLED", "ON", "NULL", "INPUT"),
+            Sequence("RETURNS", "NULL", "ON", "NULL", "INPUT"),
+            "STRICT",
+            optional=True,
+        ),
+        OneOf("VOLATILE", "IMMUTABLE", optional=True),
+        Sequence(
+            "RUNTIME_VERSION",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Ref("CommentEqualsClauseSegment", optional=True),
+        Sequence(
+            "IMPORTS",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+            optional=True,
+        ),
+        Sequence(
+            "SECRETS",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Sequence(
+                    Delimited(
+                        Sequence(
+                            Ref("QuotedLiteralSegment"),
+                            Ref("EqualsSegment"),
+                            AnyNumberOf(
+                                Sequence(
+                                    Ref("SingleIdentifierGrammar"),
+                                    Ref("DotSegment"),
+                                    optional=True,
+                                ),
+                            ),
+                            Ref("SingleIdentifierGrammar"),
+                        )
+                    )
+                )
+            ),
+            optional=True,
+        ),
+        Sequence(
+            "EXTERNAL_ACCESS_INTEGRATIONS",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        AnyNumberOf(
+                            Sequence(
+                                Ref("SingleIdentifierGrammar"),
+                                Ref("DotSegment"),
+                                optional=True,
+                            )
+                        ),
+                        Ref("SingleIdentifierGrammar"),
+                    )
+                )
+            ),
+            optional=True,
+        ),
+        Sequence(
+            "PACKAGES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
+            optional=True,
+        ),
+        Sequence(
+            "HANDLER",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "TARGET_PATH",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "ARTIFACT_REPOSITORY",
+            Ref("EqualsSegment"),
+            OneOf(
+                Ref("ObjectReferenceSegment"),
+                Ref("QuotedLiteralSegment"),
+            ),
+            optional=True,
+        ),
+        Sequence("EXECUTE", "AS", Ref("ProcedureCallerGrammar"), optional=True),
+        optional=True,
+    ),
+    # Stored procedure arguments may declare a direction, unlike function
+    # arguments.
+    # https://docs.snowflake.com/en/sql-reference/sql/create-procedure
+    ProcedureParameterGrammar=Sequence(
+        OneOf(
+            Ref("DatatypeSegment"),
+            Sequence(
+                Ref("ParameterNameSegment"),
+                OneOf("IN", "INPUT", "OUT", "OUTPUT", optional=True),
+                Ref("DatatypeSegment"),
+            ),
+        ),
+        Sequence(
+            "DEFAULT",
+            Ref("ExpressionSegment"),
+            optional=True,
+        ),
+    ),
+    # EXECUTE AS { CALLER | OWNER | RESTRICTED CALLER }
+    ProcedureCallerGrammar=OneOf(
+        "CALLER",
+        "OWNER",
+        Sequence("RESTRICTED", "CALLER"),
+    ),
+    # Data governance clauses which are shared between the CREATE and ALTER
+    # statements of tables, views, materialized views and dynamic tables.
+    # https://docs.snowflake.com/en/sql-reference/sql/create-table
+    ProjectionPolicyGrammar=Sequence(
+        Ref.keyword("WITH", optional=True),
+        "PROJECTION",
+        "POLICY",
+        Ref("ObjectReferenceSegment"),
+    ),
+    AggregationPolicyGrammar=Sequence(
+        Ref.keyword("WITH", optional=True),
+        "AGGREGATION",
+        "POLICY",
+        Ref("ObjectReferenceSegment"),
+        Sequence(
+            "ENTITY",
+            "KEY",
+            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+            optional=True,
+        ),
+    ),
+    JoinPolicyGrammar=Sequence(
+        Ref.keyword("WITH", optional=True),
+        "JOIN",
+        "POLICY",
+        Ref("ObjectReferenceSegment"),
+        Sequence(
+            "ALLOWED",
+            "JOIN",
+            "KEYS",
+            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+            optional=True,
+        ),
+    ),
+    StorageLifecyclePolicyGrammar=Sequence(
+        Ref.keyword("WITH", optional=True),
+        "STORAGE",
+        "LIFECYCLE",
+        "POLICY",
+        Ref("ObjectReferenceSegment"),
+        "ON",
+        Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+    ),
+    # WITH CONTACT ( <purpose> = <contact_name> [ , ... ] ), as accepted by the
+    # CREATE statements. The ALTER statements use the unbracketed form.
+    ContactBracketedGrammar=Sequence(
+        "WITH",
+        "CONTACT",
+        Bracketed(
+            Delimited(
+                Sequence(
+                    Ref("PurposeGrammar"),
+                    Ref("EqualsSegment"),
+                    Ref("ObjectReferenceSegment"),
+                )
+            )
+        ),
+    ),
+    CopyTagsGrammar=Sequence("COPY", "TAGS"),
+    # The SET/UNSET actions those policies share between the ALTER
+    # statements of tables, views and dynamic tables.
+    AggregationPolicyActionGrammar=OneOf(
+        Sequence(
+            "SET",
+            "AGGREGATION",
+            "POLICY",
+            Ref("ObjectReferenceSegment"),
+            Sequence(
+                "ENTITY",
+                "KEY",
+                Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                optional=True,
+            ),
+            Ref.keyword("FORCE", optional=True),
+        ),
+        Sequence("UNSET", "AGGREGATION", "POLICY"),
+    ),
+    JoinPolicyActionGrammar=OneOf(
+        Sequence(
+            "SET",
+            "JOIN",
+            "POLICY",
+            Ref("ObjectReferenceSegment"),
+            Ref.keyword("FORCE", optional=True),
+        ),
+        Sequence("UNSET", "JOIN", "POLICY"),
+    ),
+    # Column level masking and projection policy actions.
+    MaskingPolicyActionGrammar=OneOf(
+        Sequence(
+            "SET",
+            Ref("MaskingPolicyGrammar"),
+            Ref.keyword("FORCE", optional=True),
+        ),
+        Sequence("UNSET", "MASKING", "POLICY"),
+    ),
+    ProjectionPolicyActionGrammar=OneOf(
+        Sequence(
+            "SET",
+            "PROJECTION",
+            "POLICY",
+            Ref("ObjectReferenceSegment"),
+            Ref.keyword("FORCE", optional=True),
+        ),
+        Sequence("UNSET", "PROJECTION", "POLICY"),
+    ),
+    # SET MASKING POLICY <name> [ USING ( <col_name> [ , ... ] ) ], as used
+    # by the column level governance actions of ALTER statements. The USING
+    # clause takes column references per the documentation.
+    # https://docs.snowflake.com/en/sql-reference/sql/alter-table-column
+    MaskingPolicyGrammar=Sequence(
+        "MASKING",
+        "POLICY",
+        Ref("FunctionNameSegment"),
+        Sequence(
+            "USING",
+            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+            optional=True,
+        ),
+    ),
 )
 
 snowflake_dialect.replace(
@@ -695,6 +1192,11 @@ snowflake_dialect.replace(
     LiteralGrammar=ansi_dialect.get_grammar("LiteralGrammar").copy(
         insert=[
             Ref("ReferencedVariableNameSegment"),
+            # Snowflake Scripting bind variables, e.g. :my_variable. These are
+            # usable wherever a literal value is expected (VALUES lists, WHERE
+            # clauses, etc.).
+            # https://docs.snowflake.com/en/developer-guide/snowflake-scripting/variables#using-a-variable-in-a-sql-statement-binding
+            Ref("BindVariableSegment"),
         ]
     ),
     AccessorGrammar=AnyNumberOf(
@@ -704,7 +1206,6 @@ snowflake_dialect.replace(
     ),
     PreTableFunctionKeywordsGrammar=OneOf(Ref("LateralKeywordSegment")),
     FunctionContentsExpressionGrammar=OneOf(
-        Ref("DatetimeUnitSegment"),
         Ref("NamedParameterExpressionSegment"),
         Ref("ReferencedVariableNameSegment"),
         Ref("LambdaExpressionSegment"),
@@ -923,6 +1424,9 @@ snowflake_dialect.replace(
                 "GEOMETRY",
                 # UUID data type
                 "UUID",
+                # IP address data type
+                # https://docs.snowflake.com/en/sql-reference/data-types-ipaddress
+                "IPADDRESS",
                 # Vector data types
                 "VECTOR",
                 # Scriptiong data types
@@ -1087,6 +1591,99 @@ class FunctionNameSegment(ansi.FunctionNameSegment):
     )
 
 
+class FirstDatePartFunctionNameSegment(BaseSegment):
+    """Unqualified built-ins with a date unit in the first argument.
+
+    https://docs.snowflake.com/en/sql-reference/functions-date-time
+    """
+
+    type = "function_name"
+    match_grammar = MultiStringParser(
+        [
+            "DATEADD",
+            "TIMEADD",
+            "TIMESTAMPADD",
+            "DATEDIFF",
+            "TIMEDIFF",
+            "TIMESTAMPDIFF",
+            "DATE_TRUNC",
+            "DATE_PART",
+            "EXTRACT",
+        ],
+        CodeSegment,
+        type="function_name_identifier",
+    )
+
+
+class FirstDatePartFunctionContentsSegment(BaseSegment):
+    """Recognize only the leading date unit, including extraction's FROM form."""
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        OneOf(Ref("DatetimeUnitSegment"), Ref("FunctionContentsExpressionGrammar")),
+        OneOf(
+            Sequence(Ref("CommaSegment"), Ref("FunctionContentsGrammar")),
+            Sequence("FROM", Ref("ExpressionSegment")),
+        ),
+    )
+
+
+class SecondDatePartFunctionNameSegment(BaseSegment):
+    """Built-ins with a date unit in the second argument."""
+
+    type = "function_name"
+    match_grammar = MultiStringParser(
+        ["LAST_DAY", "TRUNC", "TRUNCATE"],
+        CodeSegment,
+        type="function_name_identifier",
+    )
+
+
+class SecondDatePartFunctionContentsSegment(BaseSegment):
+    """An expression followed by an optional date unit.
+
+    https://docs.snowflake.com/en/sql-reference/functions/last_day
+    https://docs.snowflake.com/en/sql-reference/functions/trunc2
+
+    TRUNC/TRUNCATE also accept a numeric scale expression in the second slot.
+    Without type information, retain their existing date-part interpretation of
+    bare unit words in that slot; other scale expressions use expression grammar.
+    """
+
+    type = "function_contents"
+    match_grammar = Bracketed(
+        Ref("FunctionContentsExpressionGrammar"),
+        Sequence(
+            Ref("CommaSegment"),
+            OneOf(Ref("DatetimeUnitSegment"), Ref("FunctionContentsExpressionGrammar")),
+            optional=True,
+        ),
+    )
+
+
+class FunctionSegment(ansi.FunctionSegment):
+    """Dispatch bare date units by function and argument position.
+
+    Generic, quoted and qualified function names retain expression arguments.
+    """
+
+    match_grammar = ansi.FunctionSegment.match_grammar.copy(
+        insert=[
+            Sequence(
+                Ref("FirstDatePartFunctionNameSegment"),
+                Ref("FirstDatePartFunctionContentsSegment"),
+                Ref("PostFunctionGrammar", optional=True),
+            ),
+            Sequence(
+                Ref("SecondDatePartFunctionNameSegment"),
+                Ref("SecondDatePartFunctionContentsSegment"),
+                Ref("PostFunctionGrammar", optional=True),
+            ),
+        ],
+        at=0,
+    )
+
+
 class DatabaseRoleReferenceSegment(ansi.ObjectReferenceSegment):
     """Database role reference ([database_name.]rolename).
 
@@ -1100,6 +1697,19 @@ class DatabaseRoleReferenceSegment(ansi.ObjectReferenceSegment):
             Sequence(Ref("SingleIdentifierGrammar"), Ref("DotSegment"), optional=True),
             Ref("SingleIdentifierGrammar"),
         ),
+    )
+
+
+class ApplicationRoleReferenceSegment(ansi.ObjectReferenceSegment):
+    """Application role reference ([application_name.]rolename).
+
+    See https://docs.snowflake.com/en/sql-reference/sql/grant-application-role
+    """
+
+    type = "application_role_reference"
+    match_grammar: Matchable = Sequence(
+        Sequence(Ref("SingleIdentifierGrammar"), Ref("DotSegment"), optional=True),
+        Ref("SingleIdentifierGrammar"),
     )
 
 
@@ -1328,12 +1938,57 @@ class ConnectByClauseSegment(BaseSegment):
     )
 
 
+class CubeRollupClauseSegment(ansi.CubeRollupClauseSegment):
+    """`CUBE` / `ROLLUP` clause within the `GROUP BY` clause.
+
+    Snowflake treats CUBE and ROLLUP as keywords rather than as the
+    function names the ANSI dialect uses, so that keyword capitalisation
+    applies to them.
+
+    https://docs.snowflake.com/en/sql-reference/constructs/group-by
+    """
+
+    match_grammar = Sequence(
+        OneOf("CUBE", "ROLLUP"),
+        Bracketed(
+            Ref("GroupingExpressionList"),
+        ),
+    )
+
+
+class GroupingSetsClauseSegment(ansi.GroupingSetsClauseSegment):
+    """`GROUPING SETS` clause within the `GROUP BY` clause.
+
+    Unlike the ANSI implementation, the elements of the list are matched
+    one by one, so a CUBE / ROLLUP entry mixed with ordinary grouping
+    expressions keeps its dedicated node instead of being swallowed into
+    a single grouping expression list.
+
+    https://docs.snowflake.com/en/sql-reference/constructs/group-by
+    """
+
+    match_grammar: Matchable = Sequence(
+        "GROUPING",
+        "SETS",
+        Bracketed(
+            Delimited(
+                Ref("CubeRollupClauseSegment"),
+                Ref("ColumnReferenceSegment"),
+                Ref("NumericLiteralSegment"),
+                Ref("ExpressionSegment"),
+                Bracketed(),  # Allows an empty grouping set
+            ),
+        ),
+    )
+
+
 class GroupByClauseSegment(ansi.GroupByClauseSegment):
     """A `GROUP BY` clause like in `SELECT`.
 
-    Snowflake supports Cube, Rollup, and Grouping Sets
+    Snowflake supports GROUP BY ALL, and mixing CUBE, ROLLUP and
+    GROUPING SETS with ordinary grouping expressions in one list.
 
-    https://docs.snowflake.com/en/sql-reference/constructs/group-by.html
+    https://docs.snowflake.com/en/sql-reference/constructs/group-by
     """
 
     match_grammar: Matchable = Sequence(
@@ -1341,12 +1996,6 @@ class GroupByClauseSegment(ansi.GroupByClauseSegment):
         "BY",
         Indent,
         OneOf(
-            Sequence(
-                OneOf("CUBE", "ROLLUP", Sequence("GROUPING", "SETS")),
-                Bracketed(
-                    Ref("GroupByContentsGrammar"),
-                ),
-            ),
             "ALL",
             Ref("GroupByContentsGrammar"),
         ),
@@ -1359,6 +2008,7 @@ class ValuesClauseSegment(ansi.ValuesClauseSegment):
 
     match_grammar = Sequence(
         "VALUES",
+        Indent,
         Delimited(
             Bracketed(
                 Delimited(
@@ -1371,6 +2021,7 @@ class ValuesClauseSegment(ansi.ValuesClauseSegment):
                 parse_mode=ParseMode.GREEDY,
             ),
         ),
+        Dedent,
     )
 
 
@@ -1389,8 +2040,10 @@ class InsertStatementSegment(BaseSegment):
             # Single table INSERT INTO.
             Sequence(
                 "INTO",
+                Indent,
                 Ref("TableReferenceSegment"),
                 Ref("BracketedColumnReferenceListGrammar", optional=True),
+                Dedent,
                 Ref("SelectableGrammar"),
             ),
             # Unconditional multi-table INSERT INTO.
@@ -1399,8 +2052,10 @@ class InsertStatementSegment(BaseSegment):
                 AnyNumberOf(
                     Sequence(
                         "INTO",
+                        Indent,
                         Ref("TableReferenceSegment"),
                         Ref("BracketedColumnReferenceListGrammar", optional=True),
+                        Dedent,
                         Ref("ValuesClauseSegment", optional=True),
                     ),
                     min_times=1,
@@ -1421,10 +2076,12 @@ class InsertStatementSegment(BaseSegment):
                         AnyNumberOf(
                             Sequence(
                                 "INTO",
+                                Indent,
                                 Ref("TableReferenceSegment"),
                                 Ref(
                                     "BracketedColumnReferenceListGrammar", optional=True
                                 ),
+                                Dedent,
                                 Ref("ValuesClauseSegment", optional=True),
                             ),
                             min_times=1,
@@ -1435,8 +2092,10 @@ class InsertStatementSegment(BaseSegment):
                 Sequence(
                     "ELSE",
                     "INTO",
+                    Indent,
                     Ref("TableReferenceSegment"),
                     Ref("BracketedColumnReferenceListGrammar", optional=True),
+                    Dedent,
                     Ref("ValuesClauseSegment", optional=True),
                     optional=True,
                 ),
@@ -1463,25 +2122,39 @@ class FunctionDefinitionGrammar(ansi.FunctionDefinitionGrammar):
 class StatementSegment(ansi.StatementSegment):
     """A generic segment, to any of its child subsegments."""
 
-    match_grammar = ansi.StatementSegment.match_grammar.copy(
-        # NOTE: The Scripting Block segment must be tried before
-        # we get to the transaction statement (from the ansi dialect)
-        # because they both start with BEGIN.
-        insert=[
-            Ref("ScriptingBlockStatementSegment"),
-        ],
-        before=Ref("TransactionStatementSegment"),
+    match_grammar = (
+        ansi.StatementSegment.match_grammar.copy(
+            # NOTE: The Scripting Block segment must be tried before
+            # we get to the transaction statement (from the ansi dialect)
+            # because they both start with BEGIN.
+            insert=[
+                Ref("ScriptingBlockStatementSegment"),
+            ],
+            before=Ref("TransactionStatementSegment"),
+        ).copy(
+            insert=[
+                Ref("DropDatabaseRoleStatementSegment"),
+                Ref("DropApplicationRoleStatementSegment"),
+            ],
+            before=Ref("DropDatabaseStatementSegment"),
+        )
     ).copy(
         insert=[
             Ref("AccessStatementSegment"),
             Ref("CreateStatementSegment"),
             Ref("DefineStatementSegment"),
             Ref("CreateDbtProjectStatementSegment"),
+            Ref("AlterDbtProjectStatementSegment"),
+            Ref("ExecuteDbtProjectStatementSegment"),
+            Ref("CreateMcpServerStatementSegment"),
             Ref("CreateDcmProjectStatementSegment"),
             Ref("CreateTaskSegment"),
+            Ref("CreateAlertSegment"),
+            Ref("AlterAlertSegment"),
             Ref("CreateUserSegment"),
             Ref("CreateCloneStatementSegment"),
             Ref("CreateProcedureStatementSegment"),
+            Ref("CallWithAnonymousProcedureSegment"),
             Ref("AlterProcedureStatementSegment"),
             Ref("ScriptingLetStatementSegment"),
             Ref("ScriptingDeclareStatementSegment"),
@@ -1505,16 +2178,21 @@ class StatementSegment(ansi.StatementSegment):
             Ref("CreateSchemaStatementSegment"),
             Ref("AlterSchemaStatementSegment"),
             Ref("CreateFunctionStatementSegment"),
+            Ref("CreateDataMetricFunctionStatementSegment"),
+            Ref("AttachDataMetricFunctionStatementSegment"),
             Ref("AlterFunctionStatementSegment"),
             Ref("CreateExternalFunctionStatementSegment"),
             Ref("CreateStageSegment"),
             Ref("DefineStageSegment"),
+            Ref("DefinePipeSegment"),
             Ref("AlterStageSegment"),
             Ref("CreateStreamStatementSegment"),
             Ref("CreateStreamlitStatementSegment"),
+            Ref("CreateNotebookStatementSegment"),
             Ref("CreateCortexSearchServiceStatementSegment"),
             Ref("AlterStreamStatementSegment"),
             Ref("AlterStreamlitStatementSegment"),
+            Ref("AlterNotebookStatementSegment"),
             Ref("AlterCortexSearchServiceStatementSegment"),
             Ref("UnsetStatementSegment"),
             Ref("UndropStatementSegment"),
@@ -1535,10 +2213,15 @@ class StatementSegment(ansi.StatementSegment):
             Ref("RemoveStatementSegment"),
             Ref("CreateDatabaseStatementSegment"),
             Ref("CreateDatabaseRoleStatementSegment"),
+            Ref("CreateApplicationRoleStatementSegment"),
             Ref("AlterRoleStatementSegment"),
+            Ref("AlterDatabaseRoleStatementSegment"),
+            Ref("AlterApplicationRoleStatementSegment"),
             Ref("AlterStorageIntegrationSegment"),
             Ref("ExecuteImmediateClauseSegment"),
             Ref("ExecuteTaskClauseSegment"),
+            Ref("ExecuteNotebookStatementSegment"),
+            Ref("ExecuteAlertStatementSegment"),
             Ref("CreateResourceMonitorStatementSegment"),
             Ref("AlterResourceMonitorStatementSegment"),
             Ref("CreateSequenceStatementSegment"),
@@ -1549,13 +2232,28 @@ class StatementSegment(ansi.StatementSegment):
             Ref("CreateExternalVolumeStatementSegment"),
             Ref("DropExternalVolumeStatementSegment"),
             Ref("AlterExternalVolumeStatementSegment"),
+            Ref("CreateGitRepositoryStatementSegment"),
+            Ref("AlterGitRepositoryStatementSegment"),
             Ref("ForInLoopSegment"),
+            Ref("ScriptingWhileLoopSegment"),
+            Ref("ScriptingLoopSegment"),
+            Ref("ScriptingRepeatLoopSegment"),
+            Ref("ScriptingBreakStatementSegment"),
+            Ref("ScriptingCaseStatementSegment"),
             Ref("CreateEventTableStatementSegment"),
             Ref("CreatePasswordPolicyStatementSegment"),
             Ref("AlterPasswordPolicyStatementSegment"),
             Ref("DropPasswordPolicyStatementSegment"),
             Ref("CreateRowAccessPolicyStatementSegment"),
             Ref("AlterRowAccessPolicyStatmentSegment"),
+            Ref("CreateAggregationPolicyStatementSegment"),
+            Ref("AlterAggregationPolicyStatementSegment"),
+            Ref("CreateProjectionPolicyStatementSegment"),
+            Ref("AlterProjectionPolicyStatementSegment"),
+            Ref("CreateStorageLifecyclePolicyStatementSegment"),
+            Ref("AlterStorageLifecyclePolicyStatementSegment"),
+            Ref("CreateSessionPolicyStatementSegment"),
+            Ref("AlterSessionPolicyStatementSegment"),
             Ref("AlterTagStatementSegment"),
             Ref("ExceptionBlockStatementSegment"),
             Ref("AlterDynamicTableStatementSegment"),
@@ -1563,12 +2261,29 @@ class StatementSegment(ansi.StatementSegment):
             Ref("DropIcebergTableStatementSegment"),
             Ref("CreateAuthenticationPolicySegment"),
             Ref("DropResourceMonitorStatementSegment"),
+            Ref("CreateSecretStatementSegment"),
+            Ref("AlterSecretStatementSegment"),
+            Ref("AlterNetworkRuleStatementSegment"),
+            Ref("CreateComputePoolStatementSegment"),
+            Ref("AlterComputePoolStatementSegment"),
+            Ref("CreateExternalAccessIntegrationStatementSegment"),
+            Ref("AlterExternalAccessIntegrationStatementSegment"),
+            Ref("CreateImageRepositoryStatementSegment"),
+            Ref("AlterImageRepositoryStatementSegment"),
             Ref("ScriptingIfStatementSegment"),
             Ref("ScriptingRaiseStatementSegment"),
         ],
         remove=[
             Ref("CreateIndexStatementSegment"),
             Ref("DropIndexStatementSegment"),
+            # Snowflake has no CREATE/DROP CAST or triggers. The inherited
+            # grammars also reference keywords (CONSTRUCTOR, REFERENCING, ...)
+            # that this dialect never registers, so reaching them raised an
+            # internal RuntimeError instead of parsing.
+            Ref("CreateCastStatementSegment"),
+            Ref("DropCastStatementSegment"),
+            Ref("CreateTriggerStatementSegment"),
+            Ref("DropTriggerStatementSegment"),
         ],
     )
 
@@ -1687,15 +2402,7 @@ class PatternSegment(BaseSegment):
     match_grammar = Sequence(
         # https://docs.snowflake.com/en/sql-reference/constructs/match_recognize.html#pattern-specifying-the-pattern-to-match
         Ref("CaretSegment", optional=True),
-        OneOf(
-            AnyNumberOf(
-                Ref("PatternOperatorGrammar"),
-            ),
-            Delimited(
-                Ref("PatternOperatorGrammar"),
-                delimiter=Ref("BitwiseOrSegment"),
-            ),
-        ),
+        Ref("PatternAlternativesGrammar"),
         Ref("DollarSegment", optional=True),
     )
 
@@ -1805,47 +2512,74 @@ class MatchRecognizeClauseSegment(BaseSegment):
 class ChangesClauseSegment(BaseSegment):
     """A `CHANGES` clause.
 
+    Two alternatives: the bounded form, where `INFORMATION` and the
+    `AT`/`BEFORE` time bounds are required, and the unbounded form
+    (`CHANGES()` or `CHANGES(INFORMATION => ...)` with no time bounds),
+    which the grammar accepts everywhere as a syntactic superset —
+    Snowflake only allows it inside custom incremental dynamic tables,
+    where the change interval is bound automatically, and enforces that
+    restriction itself.
+
     https://docs.snowflake.com/en/sql-reference/constructs/changes.html
+    https://docs.snowflake.com/en/user-guide/dynamic-tables/custom-incrementalization
     """
 
     type = "changes_clause"
-    match_grammar = Sequence(
-        "CHANGES",
-        Bracketed(
-            "INFORMATION",
-            Ref("ParameterAssignerSegment"),
-            OneOf("DEFAULT", "APPEND_ONLY"),
-            parse_mode=ParseMode.GREEDY,
-        ),
-        OneOf(
+    match_grammar = OneOf(
+        # Bounded form: the standard CHANGES clause.
+        Sequence(
+            "CHANGES",
+            Bracketed(
+                "INFORMATION",
+                Ref("ParameterAssignerSegment"),
+                OneOf("DEFAULT", "APPEND_ONLY"),
+                parse_mode=ParseMode.GREEDY,
+            ),
+            OneOf(
+                Sequence(
+                    "AT",
+                    Bracketed(
+                        OneOf("TIMESTAMP", "OFFSET", "STATEMENT", "STREAM"),
+                        Ref("ParameterAssignerSegment"),
+                        Ref("ExpressionSegment"),
+                        parse_mode=ParseMode.GREEDY,
+                    ),
+                ),
+                Sequence(
+                    "BEFORE",
+                    Bracketed(
+                        "STATEMENT",
+                        Ref("ParameterAssignerSegment"),
+                        Ref("ExpressionSegment"),
+                        parse_mode=ParseMode.GREEDY,
+                    ),
+                ),
+            ),
             Sequence(
-                "AT",
+                "END",
                 Bracketed(
                     OneOf("TIMESTAMP", "OFFSET", "STATEMENT", "STREAM"),
                     Ref("ParameterAssignerSegment"),
                     Ref("ExpressionSegment"),
                     parse_mode=ParseMode.GREEDY,
                 ),
-            ),
-            Sequence(
-                "BEFORE",
-                Bracketed(
-                    "STATEMENT",
-                    Ref("ParameterAssignerSegment"),
-                    Ref("ExpressionSegment"),
-                    parse_mode=ParseMode.GREEDY,
-                ),
+                optional=True,
             ),
         ),
+        # Unbounded form: no time bounds. This must not be GREEDY, otherwise
+        # a table named CHANGES followed by a column list (e.g.
+        # `CREATE TABLE db.sch.CHANGES (col INT)`) matches this clause and
+        # terminates the object reference early.
         Sequence(
-            "END",
+            "CHANGES",
             Bracketed(
-                OneOf("TIMESTAMP", "OFFSET", "STATEMENT"),
-                Ref("ParameterAssignerSegment"),
-                Ref("ExpressionSegment"),
-                parse_mode=ParseMode.GREEDY,
+                Sequence(
+                    "INFORMATION",
+                    Ref("ParameterAssignerSegment"),
+                    OneOf("DEFAULT", "APPEND_ONLY"),
+                    optional=True,
+                ),
             ),
-            optional=True,
         ),
     )
 
@@ -1857,7 +2591,7 @@ class FromAtExpressionSegment(BaseSegment):
     match_grammar = Sequence(
         "AT",
         Bracketed(
-            OneOf("TIMESTAMP", "OFFSET", "STATEMENT"),
+            OneOf("TIMESTAMP", "OFFSET", "STATEMENT", "STREAM"),
             Ref("ParameterAssignerSegment"),
             Ref("ExpressionSegment"),
         ),
@@ -1871,7 +2605,7 @@ class FromBeforeExpressionSegment(BaseSegment):
     match_grammar = Sequence(
         "BEFORE",
         Bracketed(
-            OneOf("TIMESTAMP", "OFFSET", "STATEMENT"),
+            OneOf("TIMESTAMP", "OFFSET", "STATEMENT", "STREAM"),
             Ref("ParameterAssignerSegment"),
             Ref("ExpressionSegment"),
             parse_mode=ParseMode.GREEDY,
@@ -1890,6 +2624,7 @@ class FromPivotExpressionSegment(BaseSegment):
         "PIVOT",
         Bracketed(
             Ref("FunctionSegment"),
+            Ref("AliasExpressionSegment", optional=True),
             "FOR",
             Ref("SingleIdentifierGrammar"),
             "IN",
@@ -1913,7 +2648,10 @@ class FromPivotExpressionSegment(BaseSegment):
 
 
 class FromUnpivotExpressionSegment(BaseSegment):
-    """An UNPIVOT expression."""
+    """An UNPIVOT expression.
+
+    https://docs.snowflake.com/en/sql-reference/constructs/unpivot
+    """
 
     type = "from_unpivot_expression"
     match_grammar = Sequence(
@@ -1924,7 +2662,14 @@ class FromUnpivotExpressionSegment(BaseSegment):
             "FOR",
             Ref("SingleIdentifierGrammar"),
             "IN",
-            Bracketed(Delimited(Ref("SingleIdentifierGrammar"))),
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        Ref("SingleIdentifierGrammar"),
+                        Ref("AliasExpressionSegment", optional=True),
+                    )
+                )
+            ),
         ),
     )
 
@@ -1948,15 +2693,18 @@ class SamplingExpressionSegment(ansi.SamplingExpressionSegment):
 
 
 class NamedParameterExpressionSegment(BaseSegment):
-    """A keyword expression.
+    """A named argument expression.
 
     e.g. 'input => custom_fields'
 
     """
 
-    type = "snowflake_keyword_expression"
+    type = "named_argument"
     match_grammar = Sequence(
-        Ref("ParameterNameSegment"),
+        OneOf(
+            Ref("NakedIdentifierSegment"),
+            Ref("QuotedIdentifierSegment"),
+        ),
         Ref("ParameterAssignerSegment"),
         OneOf(
             Ref("LiteralGrammar"),
@@ -2162,6 +2910,7 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
 
     match_grammar: Matchable = Sequence(
         "ALTER",
+        Ref.keyword("ICEBERG", optional=True),
         "TABLE",
         Ref("IfExistsGrammar", optional=True),
         Ref("TableReferenceSegment"),
@@ -2182,31 +2931,40 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
             # N.B. Since SEARCH and OPTIMIZATION are unreserved keywords
             # we move this above AlterTableTableColumnActionSegment
             # in order to avoid matching these as columns.
-            Sequence(
-                OneOf(
-                    "ADD",
-                    "DROP",
-                ),
-                "SEARCH",
-                "OPTIMIZATION",
-            ),
+            Ref("SearchOptimizationActionSegment"),
             Ref("AlterTableClusteringActionSegment"),
             Ref("AlterTableConstraintActionSegment"),
-            # @TODO: constraintAction
             # @TODO: extTableColumnAction
             # SET Table options
             # @TODO: Restrict the list of parameters supported per Snowflake doc.
             Sequence(
                 Ref.keyword("SET"),
-                OneOf(
-                    Ref("ParameterNameSegment"),
-                    Ref.keyword("COMMENT"),
-                ),
-                Ref("EqualsSegment", optional=True),
-                OneOf(
-                    Ref("LiteralGrammar"),
-                    Ref("NakedIdentifierSegment"),
-                    Ref("QuotedLiteralSegment"),
+                Delimited(
+                    OneOf(
+                        # CONTACT <purpose> = <contact_name> [ , ... ]
+                        Sequence(
+                            "CONTACT",
+                            Delimited(
+                                Sequence(
+                                    Ref("PurposeGrammar"),
+                                    Ref("EqualsSegment"),
+                                    Ref("ObjectReferenceSegment"),
+                                ),
+                            ),
+                        ),
+                        Sequence(
+                            OneOf(
+                                Ref("ParameterNameSegment"),
+                                Ref.keyword("COMMENT"),
+                            ),
+                            Ref("EqualsSegment", optional=True),
+                            OneOf(
+                                Ref("LiteralGrammar"),
+                                Ref("NakedIdentifierSegment"),
+                                Ref("QuotedLiteralSegment"),
+                            ),
+                        ),
+                    ),
                 ),
             ),
             # @TODO: add more constraint actions
@@ -2219,6 +2977,7 @@ class AlterTableStatementSegment(ansi.AlterTableStatementSegment):
                 Ref("PrimaryKeyGrammar"),
                 Bracketed(Delimited(Ref("ColumnReferenceSegment"), optional=True)),
             ),
+            Ref("DataMetricFunctionActionSegment"),
             Ref("AlterTableTableColumnActionSegment"),
             # UNSET Table options
             Sequence(
@@ -2288,45 +3047,159 @@ class DataGovernancePolicyTagActionSegment(BaseSegment):
             "ACCESS",
             "POLICIES",
         ),
+        Ref("AggregationPolicyActionGrammar"),
+        Ref("JoinPolicyActionGrammar"),
         Sequence(
-            "SET",
-            "AGGREGATION",
+            "ADD",
+            "STORAGE",
+            "LIFECYCLE",
             "POLICY",
             Ref("ObjectReferenceSegment"),
-            Sequence(
-                "ENTITY",
-                "KEY",
-                Bracketed(
-                    Delimited(
-                        Ref("ObjectReferenceSegment"),
+            "ON",
+            Bracketed(
+                Delimited(
+                    Ref("ColumnReferenceSegment"),
+                ),
+            ),
+        ),
+        Sequence(
+            "DROP",
+            "STORAGE",
+            "LIFECYCLE",
+            "POLICY",
+        ),
+    )
+
+
+class DataMetricFunctionActionSegment(BaseSegment):
+    """Add, drop or modify data metric functions on a table or view.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-table
+    https://docs.snowflake.com/en/sql-reference/sql/alter-view
+    """
+
+    type = "data_metric_function_action"
+
+    # ON ( <col_name> [ , ... ] [ , TABLE <table_name>( <col_name> [ , ... ] ) ] )
+    _on_columns = Sequence(
+        "ON",
+        Bracketed(
+            Delimited(
+                Sequence(
+                    "TABLE",
+                    OneOf(
+                        Sequence(
+                            Ref("TableReferenceSegment"),
+                            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                        ),
+                        Bracketed(
+                            Ref("TableReferenceSegment"),
+                            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                        ),
                     ),
                 ),
-                optional=True,
-            ),
-            Sequence(
-                "FORCE",
+                Ref("ColumnReferenceSegment"),
                 optional=True,
             ),
         ),
+    )
+
+    _expectations = Delimited(
         Sequence(
-            "UNSET",
-            "AGGREGATION",
-            "POLICY",
+            Ref("SingleIdentifierGrammar"),
+            Bracketed(Ref("ExpressionSegment")),
+        ),
+    )
+
+    _properties = AnySetOf(
+        Sequence(
+            "ANOMALY_DETECTION",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
         ),
         Sequence(
-            "SET",
-            "JOIN",
-            "POLICY",
-            Ref("ObjectReferenceSegment"),
-            Sequence(
-                "FORCE",
-                optional=True,
+            "SENSITIVITY",
+            Ref("EqualsSegment"),
+            OneOf(Ref("QuotedLiteralSegment"), Ref("NakedIdentifierSegment")),
+        ),
+        Sequence(
+            "DATA_QUALITY_NOTIFICATION",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
+        ),
+    )
+
+    _add_options = AnySetOf(
+        Sequence(
+            "WITHIN",
+            "GROUP",
+            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+            Sequence("GROUP", "LIMIT", Ref("NumericLiteralSegment"), optional=True),
+        ),
+        Sequence("FILTER", Bracketed(Ref("ExpressionSegment"))),
+        Sequence("EXPECTATION", _expectations),
+        Sequence("EXECUTE", "AS", "ROLE", Ref("RoleReferenceSegment")),
+        Sequence(
+            "ANOMALY_DETECTION",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
+        ),
+        Sequence(
+            "SENSITIVITY",
+            Ref("EqualsSegment"),
+            OneOf(Ref("QuotedLiteralSegment"), Ref("NakedIdentifierSegment")),
+        ),
+    )
+
+    _modify_action = OneOf(
+        "SUSPEND",
+        "RESUME",
+        Sequence(OneOf("ADD", "MODIFY"), "EXPECTATION", _expectations),
+        Sequence(
+            "DROP",
+            "EXPECTATION",
+            Delimited(Ref("SingleIdentifierGrammar")),
+        ),
+        Sequence("FILTER", Bracketed(Ref("ExpressionSegment", optional=True))),
+        Sequence("SET", _properties),
+    )
+
+    match_grammar = OneOf(
+        # ADD DATA METRIC FUNCTION <name> ON (...) [ options ] [ , <name> ON (...) ... ]
+        Sequence(
+            "ADD",
+            "DATA",
+            "METRIC",
+            "FUNCTION",
+            Delimited(
+                Sequence(
+                    Ref("FunctionNameSegment"),
+                    _on_columns,
+                    Sequence(_add_options, optional=True),
+                ),
             ),
         ),
+        # DROP DATA METRIC FUNCTION <name> ON (...) [ , <name> ON (...) ... ]
         Sequence(
-            "UNSET",
-            "JOIN",
-            "POLICY",
+            "DROP",
+            "DATA",
+            "METRIC",
+            "FUNCTION",
+            Delimited(Sequence(Ref("FunctionNameSegment"), _on_columns)),
+        ),
+        # MODIFY DATA METRIC FUNCTION <name> [ ON (...) ] <action> [ , ... ]
+        Sequence(
+            "MODIFY",
+            "DATA",
+            "METRIC",
+            "FUNCTION",
+            Delimited(
+                Sequence(
+                    Ref("FunctionNameSegment"),
+                    Sequence(_on_columns, optional=True),
+                    _modify_action,
+                ),
+            ),
         ),
     )
 
@@ -2409,6 +3282,7 @@ class AlterTableTableColumnActionSegment(BaseSegment):
                         ),
                         optional=True,
                     ),
+                    Ref("ProjectionPolicyGrammar", optional=True),
                     Ref("CommentClauseSegment", optional=True),
                 ),
             ),
@@ -2454,6 +3328,7 @@ class AlterTableTableColumnActionSegment(BaseSegment):
                                     Ref("DatatypeSegment"),
                                 ),
                                 Ref("CommentClauseSegment"),
+                                Sequence("UNSET", "COMMENT"),
                             ),
                         ),
                         Sequence(
@@ -2482,6 +3357,22 @@ class AlterTableTableColumnActionSegment(BaseSegment):
                             Ref("ColumnReferenceSegment"),
                             "UNSET",
                             "MASKING",
+                            "POLICY",
+                        ),
+                        Sequence(
+                            "COLUMN",
+                            Ref("ColumnReferenceSegment"),
+                            "SET",
+                            "PROJECTION",
+                            "POLICY",
+                            Ref("ObjectReferenceSegment"),
+                            Ref.keyword("FORCE", optional=True),
+                        ),
+                        Sequence(
+                            "COLUMN",
+                            Ref("ColumnReferenceSegment"),
+                            "UNSET",
+                            "PROJECTION",
                             "POLICY",
                         ),
                         Sequence(
@@ -2595,22 +3486,50 @@ class AlterTableConstraintActionSegment(BaseSegment):
             "ADD",
             Ref("OutOfLineConstraintPropertiesSegment"),
         ),
+        # DROP { CONSTRAINT <name> | PRIMARY KEY | UNIQUE | FOREIGN KEY }
+        #      ( <col_name> [ , ... ] ) [ CASCADE | RESTRICT ]
         Sequence(
             "DROP",
-            Sequence("CONSTRAINT", Ref("NakedIdentifierSegment"), optional=True),
             OneOf(
+                Sequence("CONSTRAINT", Ref("SingleIdentifierGrammar")),
+                Sequence(
+                    OneOf(
+                        Ref("PrimaryKeyGrammar"),
+                        Ref("ForeignKeyGrammar"),
+                        Ref("UniqueKeyGrammar"),
+                    ),
+                    Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                ),
+            ),
+            OneOf("CASCADE", "RESTRICT", optional=True),
+        ),
+        # { ALTER | MODIFY } { CONSTRAINT <name> | PRIMARY KEY | UNIQUE
+        #                    | FOREIGN KEY } ( <col_name> [ , ... ] )
+        #     [ [ NOT ] ENFORCED ] [ VALIDATE | NOVALIDATE ] [ RELY | NORELY ]
+        Sequence(
+            OneOf("ALTER", "MODIFY"),
+            OneOf(
+                Sequence("CONSTRAINT", Ref("SingleIdentifierGrammar")),
                 Ref("PrimaryKeyGrammar"),
                 Ref("ForeignKeyGrammar"),
                 Ref("UniqueKeyGrammar"),
             ),
-            Delimited(Ref("ColumnReferenceSegment")),
+            Bracketed(
+                Delimited(Ref("ColumnReferenceSegment")),
+                optional=True,
+            ),
+            AnySetOf(
+                Sequence(Ref.keyword("NOT", optional=True), "ENFORCED"),
+                OneOf("VALIDATE", "NOVALIDATE"),
+                OneOf("RELY", "NORELY"),
+            ),
         ),
         Sequence(
             "RENAME",
             "CONSTRAINT",
-            Ref("NakedIdentifierSegment"),
+            Ref("SingleIdentifierGrammar"),
             "TO",
-            Ref("NakedIdentifierSegment"),
+            Ref("SingleIdentifierGrammar"),
         ),
     )
 
@@ -2648,8 +3567,8 @@ class SearchOptimizationActionSegment(BaseSegment):
                             Ref.keyword("EQUALITY", optional=True),
                         )
                     ),
+                    optional=True,
                 ),
-                optional=True,
             ),
         ),
     )
@@ -2679,6 +3598,27 @@ class TableColumnCommentActionSegment(BaseSegment):
     )
 
 
+class AlterDynamicTableColumnActionSegment(BaseSegment):
+    """The column level `dataGovnPolicyTagAction` of `ALTER DYNAMIC TABLE`.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-dynamic-table
+    """
+
+    type = "alter_dynamic_table_column_action"
+
+    match_grammar = Sequence(
+        OneOf("ALTER", "MODIFY"),
+        Ref.keyword("COLUMN", optional=True),
+        Ref("ColumnReferenceSegment"),
+        OneOf(
+            Ref("MaskingPolicyActionGrammar"),
+            Ref("ProjectionPolicyActionGrammar"),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+        ),
+    )
+
+
 class AlterDynamicTableStatementSegment(BaseSegment):
     """An `ALTER DYNAMIC TABLE` Statement.
 
@@ -2697,11 +3637,19 @@ class AlterDynamicTableStatementSegment(BaseSegment):
             "RESUME",
             Sequence("RENAME", "TO", Ref("TableReferenceSegment")),
             Sequence("SWAP", "WITH", Ref("TableReferenceSegment")),
+            # Only a REFRESH may target several dynamic tables at once.
+            Sequence(
+                AnyNumberOf(
+                    Sequence(Ref("CommaSegment"), Ref("TableReferenceSegment")),
+                    min_times=1,
+                ),
+                "REFRESH",
+                Sequence("COPY", "SESSION", optional=True),
+            ),
             Sequence("REFRESH", Sequence("COPY", "SESSION", optional=True)),
             Ref("AlterTableClusteringActionSegment"),
             Ref("TableColumnCommentActionSegment"),
-            # TODO: Masking policy:
-            # This might go under the DataGovernancePolicyTagActionSegment
+            Ref("AlterDynamicTableColumnActionSegment"),
             Ref("DataGovernancePolicyTagActionSegment"),
             Ref("SearchOptimizationActionSegment"),
             Sequence(
@@ -2754,6 +3702,26 @@ class AlterDynamicTableStatementSegment(BaseSegment):
                         "WHERE",
                         Bracketed(Ref("ExpressionSegment")),
                     ),
+                    Ref("FrozenWhereGrammar"),
+                    Sequence(
+                        "SCHEDULER",
+                        Ref("EqualsSegment"),
+                        OneOf("DISABLE", "ENABLE"),
+                    ),
+                    Sequence(
+                        "INITIALIZATION_WAREHOUSE",
+                        Ref("EqualsSegment"),
+                        OneOf(
+                            Ref("ObjectReferenceSegment"),
+                            Ref("QuotedLiteralSegment"),
+                        ),
+                    ),
+                    Ref("ExecuteAsUserGrammar"),
+                    Sequence(
+                        "ROW_TIMESTAMP",
+                        Ref("EqualsSegment"),
+                        Ref("BooleanLiteralGrammar"),
+                    ),
                 ),
             ),
             Sequence(
@@ -2766,7 +3734,141 @@ class AlterDynamicTableStatementSegment(BaseSegment):
                     "LOG_LEVEL",
                     Sequence("CONTACT", Ref("PurposeGrammar")),
                     "IMMUTABLE",
+                    "INITIALIZATION_WAREHOUSE",
+                    "ROW_TIMESTAMP",
+                    Sequence("FROZEN", "WHERE"),
+                    Sequence("EXECUTE", "AS", "USER"),
+                    Sequence("DCM", "PROJECT"),
                 ),
+            ),
+        ),
+    )
+
+
+class CreateGitRepositoryStatementSegment(BaseSegment):
+    """A Snowflake `CREATE GIT REPOSITORY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-git-repository
+    """
+
+    type = "create_git_repository_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "GIT",
+        "REPOSITORY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        AnySetOf(
+            Sequence("ORIGIN", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Sequence(
+                "API_INTEGRATION",
+                Ref("EqualsSegment"),
+                Ref("ObjectReferenceSegment"),
+            ),
+            Sequence(
+                "GIT_CREDENTIALS",
+                Ref("EqualsSegment"),
+                Ref("ObjectReferenceSegment"),
+            ),
+            Ref("CommentEqualsClauseSegment"),
+            Ref("TagBracketedEqualsSegment"),
+        ),
+    )
+
+
+class CreateImageRepositoryStatementSegment(BaseSegment):
+    """A Snowflake `CREATE IMAGE REPOSITORY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-image-repository
+    """
+
+    type = "create_image_repository_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "IMAGE",
+        "REPOSITORY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        AnySetOf(
+            Sequence(
+                "ENCRYPTION",
+                Ref("EqualsSegment"),
+                Bracketed(
+                    Sequence("TYPE", Ref("EqualsSegment"), Ref("QuotedLiteralSegment"))
+                ),
+            ),
+            Ref("CommentEqualsClauseSegment"),
+            Ref("TagBracketedEqualsSegment"),
+        ),
+    )
+
+
+class AlterImageRepositoryStatementSegment(BaseSegment):
+    """A Snowflake `ALTER IMAGE REPOSITORY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-image-repository
+    """
+
+    type = "alter_image_repository_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "IMAGE",
+        "REPOSITORY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence(
+                "SET",
+                OneOf(Ref("CommentEqualsClauseSegment"), Ref("TagEqualsSegment")),
+            ),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence("UNSET", "COMMENT"),
+        ),
+    )
+
+
+class AlterGitRepositoryStatementSegment(BaseSegment):
+    """A Snowflake `ALTER GIT REPOSITORY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-git-repository
+    """
+
+    type = "alter_git_repository_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "GIT",
+        "REPOSITORY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            "FETCH",
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence(
+                "SET",
+                AnySetOf(
+                    Sequence(
+                        "GIT_CREDENTIALS",
+                        Ref("EqualsSegment"),
+                        Ref("ObjectReferenceSegment"),
+                    ),
+                    Sequence(
+                        "API_INTEGRATION",
+                        Ref("EqualsSegment"),
+                        Ref("ObjectReferenceSegment"),
+                    ),
+                    Ref("CommentEqualsClauseSegment"),
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(OneOf("GIT_CREDENTIALS", "COMMENT")),
             ),
         ),
     )
@@ -2780,27 +3882,37 @@ class AlterWarehouseStatementSegment(BaseSegment):
     """
 
     type = "alter_warehouse_statement"
+
+    # These actions accept the warehouse name being omitted, in which case
+    # they apply to the warehouse in use for the session.
+    _session_actions = OneOf(
+        "SUSPEND",
+        Sequence(
+            "RESUME",
+            Sequence("IF", "SUSPENDED", optional=True),
+        ),
+        Sequence("ABORT", "ALL", "QUERIES"),
+    )
+
     match_grammar = Sequence(
         "ALTER",
         "WAREHOUSE",
         Ref("IfExistsGrammar", optional=True),
         OneOf(
+            _session_actions,
             Sequence(
-                Ref("ObjectReferenceSegment", optional=True),
+                Ref("ObjectReferenceSegment"),
                 OneOf(
-                    "SUSPEND",
+                    _session_actions,
+                    # Adaptive warehouses only:
+                    "ENABLE",
+                    "DISABLE",
+                    # Interactive warehouses only:
                     Sequence(
-                        "RESUME",
-                        Sequence("IF", "SUSPENDED", optional=True),
+                        OneOf("ADD", "DROP"),
+                        "TABLES",
+                        Bracketed(Delimited(Ref("TableReferenceSegment"))),
                     ),
-                ),
-            ),
-            Sequence(
-                Ref("ObjectReferenceSegment", optional=True),
-                Sequence(
-                    "ABORT",
-                    "ALL",
-                    "QUERIES",
                 ),
             ),
             Sequence(
@@ -2826,6 +3938,7 @@ class AlterWarehouseStatementSegment(BaseSegment):
                 Ref("ObjectReferenceSegment"),
                 "UNSET",
                 OneOf(
+                    Sequence("DCM", "PROJECT"),
                     Delimited(Ref("NakedIdentifierSegment")),
                     Sequence("TAG", Delimited(Ref("TagReferenceSegment"))),
                 ),
@@ -2865,14 +3978,16 @@ class AlterShareStatementSegment(BaseSegment):
             ),
             Sequence(
                 "SET",
-                "ACCOUNTS",
-                Ref("EqualsSegment"),
-                Delimited(Ref("ObjectReferenceSegment")),
-                Ref("CommentEqualsClauseSegment", optional=True),
-            ),
-            Sequence(
-                "SET",
-                Ref("TagEqualsSegment"),
+                OneOf(
+                    Sequence(
+                        "ACCOUNTS",
+                        Ref("EqualsSegment"),
+                        Delimited(Ref("ObjectReferenceSegment")),
+                        Ref("CommentEqualsClauseSegment", optional=True),
+                    ),
+                    Ref("CommentEqualsClauseSegment"),
+                    Ref("TagEqualsSegment"),
+                ),
             ),
             Sequence(
                 "UNSET",
@@ -3096,6 +4211,21 @@ class LogLevelEqualsSegment(BaseSegment):
             "ERROR",
             "FATAL",
             "OFF",
+            # The documented form quotes the level; only the documented
+            # values are accepted.
+            MultiStringParser(
+                [
+                    "'TRACE'",
+                    "'DEBUG'",
+                    "'INFO'",
+                    "'WARN'",
+                    "'ERROR'",
+                    "'FATAL'",
+                    "'OFF'",
+                ],
+                CodeSegment,
+                type="quoted_literal",
+            ),
         ),
     )
 
@@ -3114,6 +4244,13 @@ class TraceLevelEqualsSegment(BaseSegment):
             "ALWAYS",
             "ON_EVENT",
             "OFF",
+            # The documented form quotes the level; only the documented
+            # values are accepted.
+            MultiStringParser(
+                ["'ALWAYS'", "'ON_EVENT'", "'OFF'"],
+                CodeSegment,
+                type="quoted_literal",
+            ),
         ),
     )
 
@@ -3131,6 +4268,39 @@ class MetricLevelEqualsSegment(BaseSegment):
         OneOf(
             "ALL",
             "NONE",
+            # The documented form quotes the level; only the documented
+            # values are accepted.
+            MultiStringParser(
+                ["'ALL'", "'NONE'"],
+                CodeSegment,
+                type="quoted_literal",
+            ),
+        ),
+    )
+
+
+class AutoEventLoggingEqualsSegment(BaseSegment):
+    """AUTO_EVENT_LOGGING clause.
+
+    https://docs.snowflake.com/en/sql-reference/parameters#auto-event-logging
+    """
+
+    type = "auto_event_logging_equals"
+    match_grammar = Sequence(
+        "AUTO_EVENT_LOGGING",
+        Ref("EqualsSegment"),
+        OneOf(
+            "LOGGING",
+            "TRACING",
+            "ALL",
+            "OFF",
+            # The documented form quotes the level; only the documented
+            # values are accepted.
+            MultiStringParser(
+                ["'LOGGING'", "'TRACING'", "'ALL'", "'OFF'"],
+                CodeSegment,
+                type="quoted_literal",
+            ),
         ),
     )
 
@@ -3262,6 +4432,7 @@ class AccessSchemaObjectSegment(ansi.AccessSchemaObjectSegment):
         "PROCEDURE",
         "ROUTINE",
         "SEQUENCE",
+        "SECRET",
         "STREAM",
         "STREAMLIT",
         "TASK",
@@ -3271,6 +4442,8 @@ class AccessSchemaObjectSegment(ansi.AccessSchemaObjectSegment):
         "WORKSPACE",
         Sequence("DBT", "PROJECT"),
         Sequence("DCM", "PROJECT"),
+        Sequence("MCP", "SERVER"),
+        Sequence("SEMANTIC", "VIEW"),
         Sequence("MATERIALIZED", "VIEW"),
         Sequence("DYNAMIC", "TABLE"),
         Sequence("EXTERNAL", "TABLE"),
@@ -3279,7 +4452,11 @@ class AccessSchemaObjectSegment(ansi.AccessSchemaObjectSegment):
         Sequence("SESSION", "POLICY"),
         Sequence("MASKING", "POLICY"),
         Sequence("ROW", "ACCESS", "POLICY"),
+        Sequence("AGGREGATION", "POLICY"),
+        Sequence("PROJECTION", "POLICY"),
         Sequence("CORTEX", "SEARCH", "SERVICE"),
+        Sequence("GIT", "REPOSITORY"),
+        Sequence("IMAGE", "REPOSITORY"),
     )
 
 
@@ -3294,6 +4471,7 @@ class AccessSchemaPluralObjectSegment(ansi.AccessSchemaPluralObjectSegment):
         "PROCEDURES",
         "ROUTINES",
         "SEQUENCES",
+        "SECRETS",
         "STREAMS",
         "STREAMLITS",
         "TASKS",
@@ -3302,7 +4480,10 @@ class AccessSchemaPluralObjectSegment(ansi.AccessSchemaPluralObjectSegment):
         "MODELS",
         "WORKSPACES",
         Sequence("DBT", "PROJECTS"),
+        Sequence("MCP", "SERVERS"),
         Sequence("DCM", "PROJECTS"),
+        Sequence("SEMANTIC", "VIEWS"),
+        Sequence("GIT", "REPOSITORIES"),
     )
 
 
@@ -3311,9 +4492,28 @@ class AccessObjectSegment(ansi.AccessObjectSegment):
 
     match_grammar: Matchable = OneOf(
         "ACCOUNT",
+        # Inherited grants support the account-wide container, which is not
+        # followed by an object reference:
+        # https://docs.snowflake.com/en/user-guide/inherited-grants-using
+        Sequence(
+            "ALL",
+            OneOf(
+                Ref("AccessSchemaPluralObjectSegment"),
+                Sequence("MATERIALIZED", "VIEWS"),
+                Sequence("EXTERNAL", "TABLES"),
+                Sequence("DYNAMIC", "TABLES"),
+                Sequence("ICEBERG", "TABLES"),
+                Sequence("FILE", "FORMATS"),
+                "SCHEMAS",
+                "WAREHOUSES",
+            ),
+            "IN",
+            "ACCOUNT",
+        ),
         Sequence(
             OneOf(
                 Sequence("RESOURCE", "MONITOR"),
+                Sequence("COMPUTE", "POOL"),
                 Sequence("EXTERNAL", "VOLUME"),
                 "WAREHOUSE",
                 "DATABASE",
@@ -3327,11 +4527,12 @@ class AccessObjectSegment(ansi.AccessObjectSegment):
                 Ref("AccessSchemaObjectSegment"),
                 Sequence(
                     OneOf("ALL", "FUTURE"),
-                    OneOf("DYNAMIC", optional=True),
                     OneOf(
                         Ref("AccessSchemaPluralObjectSegment"),
                         Sequence("MATERIALIZED", "VIEWS"),
                         Sequence("EXTERNAL", "TABLES"),
+                        Sequence("DYNAMIC", "TABLES"),
+                        Sequence("ICEBERG", "TABLES"),
                         Sequence("FILE", "FORMATS"),
                     ),
                     "IN",
@@ -3344,7 +4545,7 @@ class AccessObjectSegment(ansi.AccessObjectSegment):
                 Ref("ObjectReferenceSegment"),
                 Sequence(
                     Ref("FunctionNameSegment"),
-                    Ref("FunctionParameterListGrammar", optional=True),
+                    Ref("FunctionSignatureParameterListSegment", optional=True),
                 ),
                 terminators=["TO", "FROM"],
             ),
@@ -3364,6 +4565,7 @@ class AccessPermissionSegment(ansi.AccessPermissionSegment):
                 "USER",
                 "WAREHOUSE",
                 "DATABASE",
+                Sequence("DATABASE", "ROLE"),
                 "INTEGRATION",
                 "SHARE",
                 "TAG",
@@ -3382,6 +4584,8 @@ class AccessPermissionSegment(ansi.AccessPermissionSegment):
         ),
         Sequence("APPLY", "MASKING", "POLICY"),
         Sequence("APPLY", "ROW", "ACCESS", "POLICY"),
+        Sequence("APPLY", "AGGREGATION", "POLICY"),
+        Sequence("APPLY", "PROJECTION", "POLICY"),
         Sequence("APPLY", "SESSION", "POLICY"),
         Sequence("APPLY", "TAG"),
         Sequence("ATTACH", "POLICY"),
@@ -3399,6 +4603,7 @@ class AccessPermissionSegment(ansi.AccessPermissionSegment):
         ),
         Sequence("MONITOR", OneOf("EXECUTION", "USAGE")),
         Sequence("OVERRIDE", "SHARE", "RESTRICTIONS"),
+        Sequence("SERVICE", OneOf("READ", "WRITE")),
         Sequence(
             OneOf(
                 Sequence(
@@ -3460,6 +4665,8 @@ class GrantStatementSegment(ansi.GrantStatementSegment):
         "GRANT",
         OneOf(
             Sequence(
+                # https://docs.snowflake.com/en/user-guide/inherited-grants-using
+                Ref.keyword("INHERITED", optional=True),
                 Ref("AccessPermissionsSegment"),
                 "ON",
                 Ref("AccessObjectSegment"),
@@ -3475,7 +4682,7 @@ class GrantStatementSegment(ansi.GrantStatementSegment):
                 "SCHEMA",
                 Ref("SchemaReferenceSegment"),
             ),
-            Sequence("APPLICATION", "ROLE", Ref("RoleReferenceSegment")),
+            Sequence("APPLICATION", "ROLE", Ref("ApplicationRoleReferenceSegment")),
             # In the case where a role is granted non-explicitly,
             # e.g. GRANT ROLE_NAME TO OTHER_ROLE_NAME
             # See https://docs.snowflake.com/en/sql-reference/sql/grant-role.html
@@ -3510,6 +4717,8 @@ class RevokeStatementSegment(ansi.RevokeStatementSegment):
         Sequence("GRANT", "OPTION", "FOR", optional=True),
         OneOf(
             Sequence(
+                # https://docs.snowflake.com/en/user-guide/inherited-grants-using
+                Ref.keyword("INHERITED", optional=True),
                 Ref("AccessPermissionsSegment"),
                 "ON",
                 Ref("AccessObjectSegment"),
@@ -3553,6 +4762,7 @@ class CreateCloneStatementSegment(BaseSegment):
             Ref("FromBeforeExpressionSegment"),
             optional=True,
         ),
+        Sequence("COPY", "GRANTS", optional=True),
     )
 
 
@@ -3710,13 +4920,19 @@ class CreateProcedureStatementSegment(BaseSegment):
 
     type = "create_procedure_statement"
     match_grammar = Sequence(
-        "CREATE",
-        Ref("AlterOrReplaceGrammar", optional=True),
-        Sequence("SECURE", optional=True),
-        "PROCEDURE",
-        Ref("IfNotExistsGrammar", optional=True),
+        OneOf(
+            Sequence(
+                "CREATE",
+                Ref("AlterOrReplaceGrammar", optional=True),
+                Sequence("SECURE", optional=True),
+                Ref("TemporaryGrammar", optional=True),
+                "PROCEDURE",
+                Ref("IfNotExistsGrammar", optional=True),
+            ),
+            Sequence("DEFINE", Sequence("SECURE", optional=True), "PROCEDURE"),
+        ),
         Ref("FunctionNameSegment"),
-        Ref("FunctionParameterListGrammar"),
+        Ref("ProcedureParameterListSegment"),
         Sequence("COPY", "GRANTS", optional=True),
         "RETURNS",
         OneOf(
@@ -3726,102 +4942,7 @@ class CreateProcedureStatementSegment(BaseSegment):
                 Bracketed(Delimited(Ref("ColumnDefinitionSegment"), optional=True)),
             ),
         ),
-        AnySetOf(
-            Sequence("NOT", "NULL", optional=True),
-            Sequence(
-                "LANGUAGE",
-                OneOf(
-                    "JAVA",
-                    "JAVASCRIPT",
-                    "PYTHON",
-                    "SCALA",
-                    "SQL",
-                ),
-                optional=True,
-            ),
-            OneOf(
-                Sequence("CALLED", "ON", "NULL", "INPUT"),
-                Sequence("RETURNS", "NULL", "ON", "NULL", "INPUT"),
-                "STRICT",
-                optional=True,
-            ),
-            OneOf("VOLATILE", "IMMUTABLE", optional=True),
-            Sequence(
-                "RUNTIME_VERSION",
-                Ref("EqualsSegment"),
-                Ref("QuotedLiteralSegment"),
-                optional=True,
-            ),
-            Ref("CommentEqualsClauseSegment", optional=True),
-            Sequence(
-                "IMPORTS",
-                Ref("EqualsSegment"),
-                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
-                optional=True,
-            ),
-            Sequence(
-                "SECRETS",
-                Ref("EqualsSegment"),
-                Bracketed(
-                    Sequence(
-                        Delimited(
-                            Sequence(
-                                Ref("QuotedLiteralSegment"),
-                                Ref("EqualsSegment"),
-                                AnyNumberOf(
-                                    Sequence(
-                                        Ref("SingleIdentifierGrammar"),
-                                        Ref("DotSegment"),
-                                        optional=True,
-                                    ),
-                                ),
-                                Ref("SingleIdentifierGrammar"),
-                            )
-                        )
-                    )
-                ),
-                optional=True,
-            ),
-            Sequence(
-                "EXTERNAL_ACCESS_INTEGRATIONS",
-                Ref("EqualsSegment"),
-                Bracketed(
-                    Delimited(
-                        Sequence(
-                            AnyNumberOf(
-                                Sequence(
-                                    Ref("SingleIdentifierGrammar"),
-                                    Ref("DotSegment"),
-                                    optional=True,
-                                )
-                            ),
-                            Ref("SingleIdentifierGrammar"),
-                        )
-                    )
-                ),
-                optional=True,
-            ),
-            Sequence(
-                "PACKAGES",
-                Ref("EqualsSegment"),
-                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
-                optional=True,
-            ),
-            Sequence(
-                "HANDLER",
-                Ref("EqualsSegment"),
-                Ref("QuotedLiteralSegment"),
-                optional=True,
-            ),
-            Sequence(
-                "TARGET_PATH",
-                Ref("EqualsSegment"),
-                Ref("QuotedLiteralSegment"),
-                optional=True,
-            ),
-            Sequence("EXECUTE", "AS", OneOf("CALLER", "OWNER"), optional=True),
-            optional=True,
-        ),
+        Ref("ProcedureDefinitionOptionsGrammar", optional=True),
         Sequence(
             "AS",
             OneOf(
@@ -3829,11 +4950,67 @@ class CreateProcedureStatementSegment(BaseSegment):
                 Ref("DoubleQuotedUDFBody"),
                 Ref("SingleQuotedUDFBody"),
                 Ref("DollarQuotedUDFBody"),
-                # ...or a SQL UDF
+                # ...or a SQL scripting body, a DECLARE section followed by
+                # its executable BEGIN...END block, or just the block
+                Sequence(
+                    Ref("ScriptingDeclareStatementSegment"),
+                    Ref("DelimiterGrammar"),
+                    Ref("ScriptingBlockStatementSegment"),
+                ),
                 Ref("ScriptingBlockStatementSegment"),
             ),
             optional=True,
         ),
+    )
+
+
+class ProcedureParameterListSegment(ansi.FunctionParameterListGrammar):
+    """The parameters for a stored procedure, which may declare a direction."""
+
+    match_grammar: Matchable = Bracketed(
+        Delimited(
+            Ref("ProcedureParameterGrammar"),
+            optional=True,
+        ),
+    )
+
+
+class CallWithAnonymousProcedureSegment(BaseSegment):
+    """A snowflake anonymous procedure, i.e. `WITH ... AS PROCEDURE ... CALL`.
+
+    https://docs.snowflake.com/en/sql-reference/sql/call-with
+    """
+
+    type = "call_with_anonymous_procedure"
+    match_grammar = Sequence(
+        "WITH",
+        Delimited(
+            Sequence(
+                Ref("FunctionNameSegment"),
+                "AS",
+                "PROCEDURE",
+                Ref("ProcedureParameterListSegment"),
+                "RETURNS",
+                OneOf(
+                    Ref("DatatypeSegment"),
+                    Sequence(
+                        "TABLE",
+                        Bracketed(
+                            Delimited(Ref("ColumnDefinitionSegment"), optional=True)
+                        ),
+                    ),
+                ),
+                Ref("ProcedureDefinitionOptionsGrammar", optional=True),
+                "AS",
+                OneOf(
+                    Ref("DoubleQuotedUDFBody"),
+                    Ref("SingleQuotedUDFBody"),
+                    Ref("DollarQuotedUDFBody"),
+                    Ref("ScriptingBlockStatementSegment"),
+                ),
+            ),
+        ),
+        Ref("CallStatementSegment"),
     )
 
 
@@ -3852,7 +5029,7 @@ class AlterProcedureStatementSegment(BaseSegment):
         Ref("FunctionParameterListGrammar"),
         OneOf(
             Sequence("RENAME", "TO", Ref("FunctionNameSegment")),
-            Sequence("EXECUTE", "AS", OneOf("CALLER", "OWNER")),
+            Sequence("EXECUTE", "AS", Ref("ProcedureCallerGrammar")),
             Sequence(
                 OneOf(
                     # eg. SET LOG_LEVEL = WARN
@@ -3863,6 +5040,8 @@ class AlterProcedureStatementSegment(BaseSegment):
                             Ref("CommentEqualsClauseSegment", optional=True),
                             Ref("LogLevelEqualsSegment", optional=True),
                             Ref("TraceLevelEqualsSegment", optional=True),
+                            Ref("MetricLevelEqualsSegment", optional=True),
+                            Ref("AutoEventLoggingEqualsSegment", optional=True),
                             Ref(
                                 "ExternalAccessIntegrationsEqualsSegment", optional=True
                             ),
@@ -3878,6 +5057,8 @@ class AlterProcedureStatementSegment(BaseSegment):
                                 Ref("CommentEqualsClauseSegment", optional=True),
                                 Ref("LogLevelEqualsSegment", optional=True),
                                 Ref("TraceLevelEqualsSegment", optional=True),
+                                Ref("MetricLevelEqualsSegment", optional=True),
+                                Ref("AutoEventLoggingEqualsSegment", optional=True),
                                 Ref(
                                     "ExternalAccessIntegrationsEqualsSegment",
                                     optional=True,
@@ -3929,12 +5110,16 @@ class AlterNetworkPolicyStatementSegment(BaseSegment):
                     Sequence(
                         "ALLOWED_IP_LIST",
                         Ref("EqualsSegment"),
-                        Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+                        Bracketed(
+                            Delimited(Ref("QuotedLiteralSegment"), optional=True)
+                        ),
                     ),
                     Sequence(
                         "BLOCKED_IP_LIST",
                         Ref("EqualsSegment"),
-                        Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+                        Bracketed(
+                            Delimited(Ref("QuotedLiteralSegment"), optional=True)
+                        ),
                     ),
                     Ref("CommentEqualsClauseSegment"),
                 ),
@@ -3998,14 +5183,24 @@ class ScriptingBlockStatementSegment(BaseSegment):
         AnyNumberOf(
             Sequence(
                 Ref("DelimiterGrammar"),
-                Ref("StatementSegment"),
+                # Exclude ExceptionBlockStatementSegment so that the EXCEPTION
+                # section is matched below as a section of this block rather
+                # than as one of the statements inside it.
+                Ref(
+                    "StatementSegment",
+                    exclude=Ref("ExceptionBlockStatementSegment"),
+                ),
             ),
             terminators=[
                 OneOf(
                     Sequence(Ref("DelimiterGrammar"), "END"),
-                    # Don't terminate on an "END FOR", because that's a different
-                    # expression.
-                    exclude=Sequence(Ref("DelimiterGrammar"), "END", "FOR"),
+                    # Don't terminate on the "END" of a nested loop or CASE
+                    # statement, because those are different expressions.
+                    exclude=Sequence(
+                        Ref("DelimiterGrammar"),
+                        "END",
+                        OneOf("FOR", "WHILE", "LOOP", "REPEAT", "CASE"),
+                    ),
                 ),
             ],
             # NOTE: We can't be greedy because there may be nested loops. This
@@ -4014,6 +5209,15 @@ class ScriptingBlockStatementSegment(BaseSegment):
         ),
         Ref("DelimiterGrammar"),
         Dedent,
+        # The EXCEPTION handler is a section of the block and not a statement
+        # within it, so it comes after the statement body has been closed and
+        # lines up with `BEGIN`.
+        # https://docs.snowflake.com/en/sql-reference/snowflake-scripting/exception
+        Sequence(
+            Ref("ExceptionBlockStatementSegment"),
+            Ref("DelimiterGrammar"),
+            optional=True,
+        ),
         "END",
         reset_terminators=True,
     )
@@ -4110,7 +5314,8 @@ class CreateFunctionStatementSegment(BaseSegment):
             Sequence("TABLE", Bracketed(Delimited(Ref("ColumnDefinitionSegment")))),
         ),
         AnySetOf(
-            Sequence("NOT", "NULL", optional=True),
+            Sequence(Ref.keyword("NOT", optional=True), "NULL", optional=True),
+            Ref.keyword("MEMOIZABLE", optional=True),
             Sequence(
                 "LANGUAGE",
                 OneOf("JAVASCRIPT", "SQL", "PYTHON", "JAVA", "SCALA"),
@@ -4168,7 +5373,7 @@ class CreateFunctionStatementSegment(BaseSegment):
             Sequence(
                 "PACKAGES",
                 Ref("EqualsSegment"),
-                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
                 optional=True,
             ),
             Sequence(
@@ -4183,6 +5388,15 @@ class CreateFunctionStatementSegment(BaseSegment):
                 Ref("QuotedLiteralSegment"),
                 optional=True,
             ),
+            Sequence(
+                "ARTIFACT_REPOSITORY",
+                Ref("EqualsSegment"),
+                OneOf(
+                    Ref("ObjectReferenceSegment"),
+                    Ref("QuotedLiteralSegment"),
+                ),
+                optional=True,
+            ),
             optional=True,
         ),
         Sequence(
@@ -4195,6 +5409,139 @@ class CreateFunctionStatementSegment(BaseSegment):
                 # ...or a SQL UDF
                 Ref("ScriptingBlockStatementSegment"),
             ),
+            optional=True,
+        ),
+    )
+
+
+class FunctionSignatureParameterListSegment(ansi.FunctionParameterListGrammar):
+    """A parameter list referencing a function by its signature.
+
+    Data metric functions are addressed by their TABLE( ... ) typed
+    signature in ALTER / DROP FUNCTION and in GRANT / REVOKE, so these
+    positions accept it alongside the ordinary parameter forms.
+
+    https://docs.snowflake.com/en/sql-reference/sql/drop-function
+    """
+
+    match_grammar: Matchable = Bracketed(
+        Delimited(
+            OneOf(
+                Ref("DataMetricFunctionTableTypeGrammar"),
+                Sequence(
+                    Ref("ParameterNameSegment"),
+                    Ref("DataMetricFunctionTableTypeGrammar"),
+                ),
+                Ref("FunctionParameterGrammar"),
+            ),
+            optional=True,
+        ),
+    )
+
+
+class DataMetricFunctionParameterListSegment(ansi.FunctionParameterListGrammar):
+    """The parameter list of a data metric function.
+
+    Every argument must be named and take a TABLE( ... ) type.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-data-metric-function
+    """
+
+    match_grammar: Matchable = Bracketed(
+        Delimited(
+            Sequence(
+                Ref("ParameterNameSegment"),
+                Ref("DataMetricFunctionNamedTableTypeGrammar"),
+            ),
+        ),
+    )
+
+
+class DataMetricFunctionReturnTypeSegment(BaseSegment):
+    """The return type of a data metric function.
+
+    The docs state the data type can only be NUMBER.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-data-metric-function
+    """
+
+    type = "data_type"
+    match_grammar: Matchable = StringParser(
+        "NUMBER", CodeSegment, type="data_type_identifier"
+    )
+
+
+class CreateDataMetricFunctionStatementSegment(BaseSegment):
+    """A `CREATE DATA METRIC FUNCTION` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-data-metric-function
+    """
+
+    type = "create_data_metric_function_statement"
+    match_grammar = Sequence(
+        "CREATE",
+        # OR REPLACE and IF NOT EXISTS are mutually exclusive.
+        OneOf(
+            Sequence(
+                Ref("OrReplaceGrammar", optional=True),
+                Ref.keyword("SECURE", optional=True),
+                "DATA",
+                "METRIC",
+                "FUNCTION",
+            ),
+            Sequence(
+                Ref.keyword("SECURE", optional=True),
+                "DATA",
+                "METRIC",
+                "FUNCTION",
+                Ref("IfNotExistsGrammar"),
+            ),
+        ),
+        Ref("FunctionNameSegment"),
+        Ref("DataMetricFunctionParameterListSegment"),
+        "RETURNS",
+        Ref("DataMetricFunctionReturnTypeSegment"),
+        Sequence(Ref.keyword("NOT", optional=True), "NULL", optional=True),
+        Sequence("LANGUAGE", "SQL", optional=True),
+        Ref("CommentEqualsClauseSegment", optional=True),
+        "AS",
+        OneOf(
+            Ref("DoubleQuotedUDFBody"),
+            Ref("SingleQuotedUDFBody"),
+            Ref("DollarQuotedUDFBody"),
+        ),
+    )
+
+
+class AttachDataMetricFunctionStatementSegment(BaseSegment):
+    """An ``ATTACH DATA METRIC FUNCTION`` statement in a DCM project.
+
+    https://docs.snowflake.com/en/user-guide/dcm-projects/dcm-projects-supported-entities#attach-data-metric-function
+    """
+
+    type = "attach_data_metric_function_statement"
+    match_grammar = Sequence(
+        "ATTACH",
+        "DATA",
+        "METRIC",
+        "FUNCTION",
+        Ref("FunctionNameSegment"),
+        "TO",
+        OneOf("TABLE", "VIEW", Sequence("DYNAMIC", "TABLE")),
+        Ref("TableReferenceSegment"),
+        "ON",
+        Bracketed(Delimited(Ref("ColumnReferenceSegment"), optional=True)),
+        AnySetOf(
+            Sequence(
+                "EXPECTATION",
+                Delimited(
+                    Sequence(
+                        Ref("SingleIdentifierGrammar"),
+                        Bracketed(Ref("ExpressionSegment")),
+                    ),
+                ),
+            ),
+            Sequence("EXECUTE", "AS", "ROLE", Ref("RoleReferenceSegment")),
             optional=True,
         ),
     )
@@ -4216,7 +5563,7 @@ class AlterFunctionStatementSegment(BaseSegment):
         "FUNCTION",
         Ref("IfExistsGrammar", optional=True),
         Ref("FunctionNameSegment"),
-        Ref("FunctionParameterListGrammar"),
+        Ref("FunctionSignatureParameterListSegment"),
         OneOf(
             Sequence("RENAME", "TO", Ref("FunctionNameSegment")),
             Sequence(
@@ -4514,6 +5861,11 @@ class WarehouseObjectPropertiesSegment(BaseSegment):
             Ref("BooleanLiteralGrammar"),
         ),
         Sequence(
+            "GENERATION",
+            Ref("EqualsSegment"),
+            Ref("WarehouseGeneration"),
+        ),
+        Sequence(
             "INITIALLY_SUSPENDED",
             Ref("EqualsSegment"),
             Ref("BooleanLiteralGrammar"),
@@ -4521,7 +5873,11 @@ class WarehouseObjectPropertiesSegment(BaseSegment):
         Sequence(
             "RESOURCE_MONITOR",
             Ref("EqualsSegment"),
-            Ref("NakedIdentifierSegment"),
+            OneOf(
+                Ref("NakedIdentifierSegment"),
+                Ref("QuotedIdentifierSegment"),
+                Ref("QuotedLiteralSegment"),
+            ),
         ),
         Sequence(
             "ENABLE_QUERY_ACCELERATION",
@@ -4657,6 +6013,11 @@ class OutOfLineConstraintPropertiesSegment(BaseSegment):
                 ),
                 Ref("ForeignKeyConstraintGrammar", optional=True),
             ),
+            # outoflineCH
+            Sequence(
+                "CHECK",
+                Bracketed(Ref("ExpressionSegment")),
+            ),
         ),
         Ref("InlineConstraintGrammar", optional=True),
     )
@@ -4734,6 +6095,7 @@ class ColumnConstraintSegment(ansi.ColumnConstraintSegment):
                 optional=True,
             ),
         ),
+        Ref("ProjectionPolicyGrammar"),
         Ref("TagBracketedEqualsSegment", optional=True),
         Ref("InlineConstraintPropertiesSegment"),
         Sequence("DEFAULT", Ref("QuotedLiteralSegment")),
@@ -4751,6 +6113,8 @@ class ColumnConstraintSegment(ansi.ColumnConstraintSegment):
             Ref("ColumnReferenceSegment"),
             # Foreign columns making up FOREIGN KEY constraint
             Ref("BracketedColumnReferenceListGrammar", optional=True),
+            Ref("ForeignKeyConstraintGrammar", optional=True),
+            Ref("InlineConstraintGrammar", optional=True),
         ),
     )
 
@@ -4884,6 +6248,110 @@ class AlterRoleStatementSegment(BaseSegment):
     )
 
 
+class AlterDatabaseRoleStatementSegment(BaseSegment):
+    """An `ALTER DATABASE ROLE` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-database-role
+    """
+
+    type = "alter_database_role_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "DATABASE",
+        "ROLE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("DatabaseRoleReferenceSegment"),
+        OneOf(
+            Sequence(
+                "SET",
+                OneOf(
+                    Ref("TagEqualsSegment"),
+                    Ref("CommentEqualsClauseSegment"),
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                OneOf(
+                    Sequence("TAG", Delimited(Ref("TagReferenceSegment"))),
+                    Sequence("COMMENT"),
+                ),
+            ),
+            Sequence(
+                "RENAME",
+                "TO",
+                Ref("DatabaseRoleReferenceSegment"),
+            ),
+        ),
+    )
+
+
+class AlterApplicationRoleStatementSegment(BaseSegment):
+    """An `ALTER APPLICATION ROLE` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-application-role
+    """
+
+    type = "alter_application_role_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "APPLICATION",
+        "ROLE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ApplicationRoleReferenceSegment"),
+        OneOf(
+            Sequence(
+                "SET",
+                Ref("CommentEqualsClauseSegment"),
+            ),
+            Sequence(
+                "UNSET",
+                Sequence("COMMENT"),
+            ),
+            Sequence(
+                "RENAME",
+                "TO",
+                Ref("ApplicationRoleReferenceSegment"),
+            ),
+        ),
+    )
+
+
+class DropDatabaseRoleStatementSegment(BaseSegment):
+    """A `DROP DATABASE ROLE` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/drop-database-role
+    """
+
+    type = "drop_database_role_statement"
+
+    match_grammar = Sequence(
+        "DROP",
+        "DATABASE",
+        "ROLE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("DatabaseRoleReferenceSegment"),
+    )
+
+
+class DropApplicationRoleStatementSegment(BaseSegment):
+    """A `DROP APPLICATION ROLE` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/drop-application-role
+    """
+
+    type = "drop_application_role_statement"
+
+    match_grammar = Sequence(
+        "DROP",
+        "APPLICATION",
+        "ROLE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ApplicationRoleReferenceSegment"),
+    )
+
+
 class CreateSequenceStatementSegment(BaseSegment):
     """A `CREATE SEQUENCE` statement.
 
@@ -4985,6 +6453,9 @@ class AlterSchemaStatementSegment(BaseSegment):
                         "MAX_DATA_EXTENSION_TIME_IN_DAYS",
                         "DEFAULT_DDL_COLLATION",
                         "COMMENT",
+                        "ROW_TIMESTAMP_DEFAULT",
+                        "LOG_LEVEL",
+                        "TRACE_LEVEL",
                     ),
                     Sequence("TAG", Delimited(Ref("TagReferenceSegment"))),
                 ),
@@ -5019,6 +6490,13 @@ class SchemaObjectParamsSegment(BaseSegment):
             Ref("EqualsSegment"),
             Ref("QuotedLiteralSegment"),
         ),
+        Sequence(
+            "ROW_TIMESTAMP_DEFAULT",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
+        ),
+        Ref("LogLevelEqualsSegment"),
+        Ref("TraceLevelEqualsSegment"),
         Ref("CommentEqualsClauseSegment"),
     )
 
@@ -5071,7 +6549,7 @@ class CreateEventTableStatementSegment(BaseSegment):
                 "GRANTS",
             ),
             Sequence(
-                "WITH",
+                Ref.keyword("WITH", optional=True),
                 "ROW",
                 "ACCESS",
                 "POLICY",
@@ -5080,10 +6558,11 @@ class CreateEventTableStatementSegment(BaseSegment):
                 Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
             ),
             Sequence(
-                "WITH",
+                Ref.keyword("WITH", optional=True),
                 Ref("CommentEqualsClauseSegment"),
             ),
             Ref("TagBracketedEqualsSegment"),
+            Ref("ContactBracketedGrammar"),
             optional=True,
         ),
     )
@@ -5115,6 +6594,15 @@ class DynamicTableOptionsSegment(BaseSegment):
                 "INITIALIZE",
                 Ref("EqualsSegment"),
                 Ref("InitializeType"),
+                optional=True,
+            ),
+            Sequence(
+                "INITIALIZATION_WAREHOUSE",
+                Ref("EqualsSegment"),
+                OneOf(
+                    Ref("ObjectReferenceSegment"),
+                    Ref("QuotedLiteralSegment"),
+                ),
                 optional=True,
             ),
             Sequence(
@@ -5162,6 +6650,7 @@ class DynamicTableOptionsSegment(BaseSegment):
                 Ref("NumericLiteralSegment"),
                 optional=True,
             ),
+            Ref("DataMetricScheduleGrammar", optional=True),
             Sequence(
                 Ref.keyword("WITH", optional=True),
                 "ROW",
@@ -5178,6 +6667,37 @@ class DynamicTableOptionsSegment(BaseSegment):
             Sequence(
                 "REQUIRE",
                 "USER",
+                optional=True,
+            ),
+            Sequence(
+                "SCHEDULER",
+                Ref("EqualsSegment"),
+                OneOf("DISABLE", "ENABLE"),
+                optional=True,
+            ),
+            Ref("FrozenWhereGrammar", optional=True),
+            Ref("ExecuteAsUserGrammar", optional=True),
+            Sequence(
+                "ROW_TIMESTAMP",
+                Ref("EqualsSegment"),
+                Ref("BooleanLiteralGrammar"),
+                optional=True,
+            ),
+            Sequence(
+                "BACKFILL",
+                "FROM",
+                Ref("ObjectReferenceSegment"),
+                optional=True,
+            ),
+            Sequence(
+                "START",
+                "AT",
+                Bracketed(
+                    OneOf("STREAM", "TIMESTAMP", "STATEMENT", "OFFSET"),
+                    Ref("ParameterAssignerSegment"),
+                    Ref("ExpressionSegment"),
+                    parse_mode=ParseMode.GREEDY,
+                ),
                 optional=True,
             ),
         ),
@@ -5241,6 +6761,30 @@ class IcebergTableOptionsSegment(BaseSegment):
             Ref("QuotedLiteralSegment"),
             optional=True,
         ),
+        Sequence(
+            "TARGET_FILE_SIZE",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "PATH_LAYOUT",
+            Ref("EqualsSegment"),
+            OneOf("FLAT", "HIERARCHICAL"),
+            optional=True,
+        ),
+        Sequence(
+            "ICEBERG_VERSION",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "PARTITION",
+            "BY",
+            Bracketed(Delimited(Ref("ExpressionSegment"))),
+            optional=True,
+        ),
     )
 
 
@@ -5257,10 +6801,23 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
             Sequence(
                 "CREATE",
                 Ref("AlterOrReplaceGrammar", optional=True),
-                Ref("TemporaryTransientGrammar", optional=True),
+                OneOf(
+                    "TRANSIENT",
+                    # READ ONLY is only valid for temporary tables cloning
+                    # another table, so it requires the TEMP keyword.
+                    Sequence(
+                        OneOf("LOCAL", "GLOBAL", optional=True),
+                        OneOf("TEMP", "TEMPORARY"),
+                        Ref.keyword("VOLATILE", optional=True),
+                        Sequence("READ", "ONLY", optional=True),
+                    ),
+                    Ref("TemporaryGrammar"),
+                    optional=True,
+                ),
                 Ref.keyword("DYNAMIC", optional=True),
                 Ref.keyword("HYBRID", optional=True),
                 Ref.keyword("ICEBERG", optional=True),
+                Ref.keyword("INTERACTIVE", optional=True),
                 "TABLE",
                 Ref("IfNotExistsGrammar", optional=True),
             ),
@@ -5288,10 +6845,12 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
                                     Bracketed(
                                         Anything(), optional=True
                                     ),  # For types like VARCHAR(100)
+                                    Sequence("GENERATED", "ALWAYS", optional=True),
                                     "AS",
                                     OptionallyBracketed(
                                         Ref("ExpressionSegment"),
                                     ),
+                                    Ref.keyword("VIRTUAL", optional=True),
                                 ),
                             ),
                             Ref("TagBracketedEqualsSegment", optional=True),
@@ -5341,7 +6900,31 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
                 optional=True,
             ),
             Sequence(
+                "ENABLE_SCHEMA_EVOLUTION",
+                Ref("EqualsSegment"),
+                Ref("BooleanLiteralGrammar"),
+                optional=True,
+            ),
+            Sequence(
+                "ERROR_LOGGING",
+                Ref("EqualsSegment"),
+                Ref("BooleanLiteralGrammar"),
+                optional=True,
+            ),
+            Sequence(
+                "ROW_TIMESTAMP",
+                Ref("EqualsSegment"),
+                Ref("BooleanLiteralGrammar"),
+                optional=True,
+            ),
+            Sequence(
                 "DEFAULT_DDL_COLLATION",
+                Ref("EqualsSegment"),
+                Ref("QuotedLiteralSegment"),
+                optional=True,
+            ),
+            Sequence(
+                "ICEBERG_DEFAULT_DDL_COLLATION",
                 Ref("EqualsSegment"),
                 Ref("QuotedLiteralSegment"),
                 optional=True,
@@ -5351,6 +6934,7 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
                 "GRANTS",
                 optional=True,
             ),
+            Ref("CopyTagsGrammar", optional=True),
             Sequence(
                 Sequence("WITH", optional=True),
                 "ROW",
@@ -5361,6 +6945,10 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
                 Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
                 optional=True,
             ),
+            Ref("AggregationPolicyGrammar", optional=True),
+            Ref("JoinPolicyGrammar", optional=True),
+            Ref("StorageLifecyclePolicyGrammar", optional=True),
+            Ref("ContactBracketedGrammar", optional=True),
             Ref("IcebergTableOptionsSegment", optional=True),
             Ref("DynamicTableOptionsSegment", optional=True),
             Ref("TagBracketedEqualsSegment", optional=True),
@@ -5371,6 +6959,22 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
                     Ref("DynamicTableOptionsSegment", optional=True),
                     "AS",
                     OptionallyBracketed(Ref("SelectableGrammar")),
+                ),
+                # Dynamic tables may define their refresh with a DML statement
+                # instead of a query.
+                Sequence(
+                    Ref("DynamicTableOptionsSegment", optional=True),
+                    "REFRESH",
+                    "USING",
+                    # The refresh definition must be a DML statement.
+                    Bracketed(
+                        OneOf(
+                            Ref("InsertStatementSegment"),
+                            Ref("MergeStatementSegment"),
+                            Ref("UpdateStatementSegment"),
+                            Ref("DeleteStatementSegment"),
+                        ),
+                    ),
                 ),
                 # Create like syntax
                 Sequence("LIKE", Ref("TableReferenceSegment")),
@@ -5386,6 +6990,156 @@ class CreateTableStatementSegment(ansi.CreateTableStatementSegment):
     )
 
 
+class CreateAlertSegment(BaseSegment):
+    """A snowflake `CREATE ALERT` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-alert
+    """
+
+    type = "create_alert_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "ALERT",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        Indent,
+        Ref("TagBracketedEqualsSegment", optional=True),
+        AnySetOf(
+            Sequence(
+                "SCHEDULE",
+                Ref("EqualsSegment"),
+                Ref("QuotedLiteralSegment"),
+            ),
+            Sequence(
+                "WAREHOUSE",
+                Ref("EqualsSegment"),
+                Ref("ObjectReferenceSegment"),
+            ),
+            Ref("CommentEqualsClauseSegment"),
+            Sequence(
+                "CONFIG",
+                Ref("EqualsSegment"),
+                Ref("QuotedLiteralSegment"),
+            ),
+            Sequence(
+                "RUNBOOK",
+                Ref("EqualsSegment"),
+                Ref("QuotedLiteralSegment"),
+            ),
+            Sequence(
+                "SUSPEND_ALERT_AFTER_NUM_FAILURES",
+                Ref("EqualsSegment"),
+                Ref("NumericLiteralSegment"),
+            ),
+        ),
+        Dedent,
+        "IF",
+        Bracketed(Ref("AlertConditionSegment")),
+        "THEN",
+        Indent,
+        Ref("StatementSegment"),
+        Dedent,
+    )
+
+
+class AlertConditionSegment(BaseSegment):
+    """The `EXISTS ( <condition> )` condition of a snowflake alert.
+
+    Used by both `CREATE ALERT ... IF( EXISTS( ... ))` and
+    `ALTER ALERT ... MODIFY CONDITION EXISTS( ... )`.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-alert
+    """
+
+    type = "alert_condition"
+
+    match_grammar = Sequence(
+        "EXISTS",
+        # The condition must be a statement which returns rows: the docs allow
+        # SELECT, SHOW and CALL. A scalar expression such as `EXISTS (1)` is
+        # not valid.
+        Bracketed(
+            OneOf(
+                Ref("SelectableGrammar"),
+                Ref("ShowStatementSegment"),
+                Ref("CallStatementSegment"),
+            )
+        ),
+    )
+
+
+class AlterAlertSegment(BaseSegment):
+    """A snowflake `ALTER ALERT` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-alert
+    """
+
+    type = "alter_alert_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "ALERT",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            "RESUME",
+            "SUSPEND",
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence(
+                "SET",
+                AnySetOf(
+                    Sequence(
+                        "WAREHOUSE",
+                        Ref("EqualsSegment"),
+                        Ref("ObjectReferenceSegment"),
+                    ),
+                    Sequence(
+                        "SCHEDULE",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Ref("CommentEqualsClauseSegment"),
+                    Sequence(
+                        "CONFIG",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Sequence(
+                        "RUNBOOK",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Sequence(
+                        "SUSPEND_ALERT_AFTER_NUM_FAILURES",
+                        Ref("EqualsSegment"),
+                        Ref("NumericLiteralSegment"),
+                    ),
+                    # `SET` must assign at least one property; a bare
+                    # `ALTER ALERT <name> SET;` is not valid.
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                # NOTE: `SCHEDULE` is settable but not unsettable, so it is
+                # deliberately absent here.
+                Delimited(
+                    "WAREHOUSE",
+                    "COMMENT",
+                    "CONFIG",
+                    "RUNBOOK",
+                    "SUSPEND_ALERT_AFTER_NUM_FAILURES",
+                ),
+            ),
+            Sequence("MODIFY", "CONDITION", Ref("AlertConditionSegment")),
+            Sequence("MODIFY", "ACTION", Ref("StatementSegment")),
+        ),
+    )
+
+
 class CreateTaskSegment(BaseSegment):
     """A snowflake `CREATE TASK` statement.
 
@@ -5394,20 +7148,25 @@ class CreateTaskSegment(BaseSegment):
 
     type = "create_task_statement"
 
-    match_grammar = Sequence(
-        OneOf(
-            Sequence(
-                "CREATE",
-                Ref("AlterOrReplaceGrammar", optional=True),
-                "TASK",
-                Ref("IfNotExistsGrammar", optional=True),
-            ),
-            Sequence("DEFINE", "TASK"),
-        ),
+    _task_definition = Sequence(
         Ref("ObjectReferenceSegment"),
         Indent,
         # https://docs.snowflake.com/en/sql-reference/sql/create-task#optional-parameters
         Ref("TagBracketedEqualsSegment", optional=True),
+        Sequence(
+            "WITH",
+            "CONTACT",
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        Ref("PurposeGrammar"),
+                        Ref("EqualsSegment"),
+                        Ref("ObjectReferenceSegment"),
+                    )
+                )
+            ),
+            optional=True,
+        ),
         AnyNumberOf(
             OneOf(
                 Sequence(
@@ -5442,6 +7201,12 @@ class CreateTaskSegment(BaseSegment):
                 Ref("EqualsSegment"),
                 Ref("NumericLiteralSegment"),
             ),
+            Sequence(
+                "OVERLAP_POLICY",
+                Ref("EqualsSegment"),
+                OneOf("NO_OVERLAP", "ALLOW_CHILD_OVERLAP", "ALLOW_ALL_OVERLAP"),
+            ),
+            Ref("TaskIdentifierValuedParameterGrammar"),
             Delimited(
                 Sequence(
                     Ref("ParameterNameSegment"),
@@ -5465,6 +7230,13 @@ class CreateTaskSegment(BaseSegment):
             Delimited(Ref("ObjectReferenceSegment")),
             optional=True,
         ),
+        Sequence(
+            "EXECUTE",
+            "AS",
+            "USER",
+            Ref("ObjectReferenceSegment"),
+            optional=True,
+        ),
         Dedent,
         Sequence(
             "WHEN",
@@ -5473,12 +7245,35 @@ class CreateTaskSegment(BaseSegment):
             Dedent,
             optional=True,
         ),
-        Sequence(
-            Ref.keyword("AS"),
-            Indent,
-            Ref("StatementSegment"),
-            Dedent,
+    )
+
+    match_grammar = Sequence(
+        OneOf(
+            Sequence(
+                "CREATE",
+                Ref("AlterOrReplaceGrammar", optional=True),
+                "TASK",
+                Ref("IfNotExistsGrammar", optional=True),
+                _task_definition,
+            ),
+            Sequence(
+                "DEFINE",
+                "TASK",
+                _task_definition,
+                OneOf("STARTED", "SUSPENDED", optional=True),
+            ),
         ),
+        Ref.keyword("AS"),
+        Indent,
+        OneOf(
+            Sequence(
+                Ref("ScriptingDeclareStatementSegment"),
+                Ref("DelimiterGrammar"),
+                Ref("ScriptingBlockStatementSegment"),
+            ),
+            Ref("StatementSegment"),
+        ),
+        Dedent,
     )
 
 
@@ -5521,7 +7316,6 @@ class CreateStatementSegment(BaseSegment):
                     Sequence("NETWORK", "POLICY"),
                     Sequence("NETWORK", "RULE"),
                     Sequence("RESOURCE", "MONITOR"),
-                    "SHARE",
                     Sequence("API", "INTEGRATION"),
                     Sequence("NOTIFICATION", "INTEGRATION"),
                     Sequence("SECURITY", "INTEGRATION"),
@@ -5542,6 +7336,7 @@ class CreateStatementSegment(BaseSegment):
                     "WAREHOUSE",
                     "DATABASE",
                     "TAG",
+                    "SHARE",
                     Sequence("EXTERNAL", "FUNCTION"),
                 ),
             ),
@@ -5567,16 +7362,12 @@ class CreateStatementSegment(BaseSegment):
             Sequence(
                 "API_ALLOWED_PREFIXES",
                 Ref("EqualsSegment"),
-                Bracketed(
-                    Ref("QuotedLiteralSegment"),
-                ),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
             ),
             Sequence(
                 "API_BLOCKED_PREFIXES",
                 Ref("EqualsSegment"),
-                Bracketed(
-                    Ref("QuotedLiteralSegment"),
-                ),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
             ),
             Sequence("API_KEY", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
             Sequence("ENABLED", Ref("EqualsSegment"), Ref("BooleanLiteralGrammar")),
@@ -5686,21 +7477,13 @@ class CreateStatementSegment(BaseSegment):
             Sequence(
                 "ALLOWED_IP_LIST",
                 Ref("EqualsSegment"),
-                Bracketed(
-                    Delimited(
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                ),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
             ),
             # For network policy
             Sequence(
                 "BLOCKED_IP_LIST",
                 Ref("EqualsSegment"),
-                Bracketed(
-                    Delimited(
-                        Ref("QuotedLiteralSegment"),
-                    ),
-                ),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
             ),
             Sequence(
                 "ALLOWED_NETWORK_RULE_LIST",
@@ -5910,36 +7693,7 @@ class CreateStatementSegment(BaseSegment):
         ),
         # Next set are Pipe statements
         # https://docs.snowflake.com/en/sql-reference/sql/create-pipe.html
-        Sequence(
-            Sequence(
-                "AUTO_INGEST",
-                Ref("EqualsSegment"),
-                Ref("BooleanLiteralGrammar"),
-                optional=True,
-            ),
-            Sequence(
-                "ERROR_INTEGRATION",
-                Ref("EqualsSegment"),
-                Ref("ObjectReferenceSegment"),
-                optional=True,
-            ),
-            Sequence(
-                "AWS_SNS_TOPIC",
-                Ref("EqualsSegment"),
-                Ref("QuotedLiteralSegment"),
-                optional=True,
-            ),
-            Sequence(
-                "INTEGRATION",
-                Ref("EqualsSegment"),
-                OneOf(
-                    Ref("QuotedLiteralSegment"),
-                    Ref("ObjectReferenceSegment"),
-                ),
-                optional=True,
-            ),
-            optional=True,
-        ),
+        Ref("PipePropertiesGrammar", optional=True),
         # Next are WAREHOUSE options
         # https://docs.snowflake.com/en/sql-reference/sql/create-warehouse.html
         Sequence(
@@ -5950,6 +7704,8 @@ class CreateStatementSegment(BaseSegment):
                 Ref("WarehouseObjectParamsSegment"),
             ),
             Ref("TagBracketedEqualsSegment", optional=True),
+            # Object parameters can follow the TAG clause.
+            Ref("WarehouseObjectParamsSegment", optional=True),
             optional=True,
         ),
         # CREATE NETWORK RULE
@@ -6029,6 +7785,8 @@ class DefineStatementSegment(BaseSegment):
                 Ref("WarehouseObjectParamsSegment"),
             ),
             Ref("TagBracketedEqualsSegment", optional=True),
+            # Object parameters can follow the TAG clause.
+            Ref("WarehouseObjectParamsSegment", optional=True),
             optional=True,
         ),
         Sequence(
@@ -6039,6 +7797,27 @@ class DefineStatementSegment(BaseSegment):
             optional=True,
         ),
         Ref("CommentEqualsClauseSegment", optional=True),
+    )
+
+
+class CreateMcpServerStatementSegment(BaseSegment):
+    """A Snowflake `CREATE MCP SERVER` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-mcp-server
+    """
+
+    type = "create_mcp_server_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "MCP",
+        "SERVER",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "FROM",
+        "SPECIFICATION",
+        Ref("DollarQuotedLiteralSegment"),
     )
 
 
@@ -6059,23 +7838,163 @@ class CreateDbtProjectStatementSegment(BaseSegment):
         Ref("ObjectReferenceSegment"),
         Sequence(
             "FROM",
+            # A stage path (eg. @my_db.my_schema.my_stage, as the Snowflake CLI
+            # sends it) or a quoted source location.
+            OneOf(Ref("StagePath"), Ref("QuotedLiteralSegment")),
+            optional=True,
+        ),
+        AnySetOf(
+            Ref("CommentEqualsClauseSegment"),
+            Sequence(
+                "DBT_VERSION",
+                Ref("EqualsSegment"),
+                OneOf(Ref("NumericLiteralSegment"), Ref("QuotedLiteralSegment")),
+            ),
+            Sequence(
+                "DEFAULT_TARGET",
+                Ref("EqualsSegment"),
+                OneOf(Ref("ObjectReferenceSegment"), Ref("QuotedLiteralSegment")),
+            ),
+            Ref("ExternalAccessIntegrationsEqualsSegment"),
+            Sequence("GIT_COMMIT", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Sequence("GIT_BRANCH", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Sequence("GIT_URL", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+        ),
+    )
+
+
+class AlterDbtProjectStatementSegment(BaseSegment):
+    """A Snowflake `ALTER DBT PROJECT` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-dbt-project
+    """
+
+    type = "alter_dbt_project_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "DBT",
+        "PROJECT",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            # eg. ADD VERSION FROM @my_stage GIT_COMMIT = '3f2a1c9'
+            Sequence(
+                "ADD",
+                "VERSION",
+                "FROM",
+                OneOf(Ref("StagePath"), Ref("QuotedLiteralSegment")),
+                AnySetOf(
+                    Sequence(
+                        "GIT_COMMIT",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Sequence(
+                        "GIT_BRANCH",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Sequence(
+                        "GIT_URL",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                ),
+            ),
+            # eg. SET DBT_VERSION = '1.12.3'
+            Sequence(
+                "SET",
+                "DBT_VERSION",
+                Ref("EqualsSegment"),
+                OneOf(Ref("NumericLiteralSegment"), Ref("QuotedLiteralSegment")),
+            ),
+        ),
+    )
+
+
+class ExecuteDbtProjectStatementSegment(BaseSegment):
+    """A Snowflake `EXECUTE DBT PROJECT` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/execute-dbt-project
+    """
+
+    type = "execute_dbt_project_statement"
+
+    match_grammar = Sequence(
+        "EXECUTE",
+        "DBT",
+        "PROJECT",
+        Ref("IfExistsGrammar", optional=True),
+        OneOf(
+            Sequence("FROM", "WORKSPACE", Ref("ObjectReferenceSegment")),
+            Ref("ObjectReferenceSegment"),
+        ),
+        Sequence(
+            "ARGS",
+            Ref("EqualsSegment"),
             Ref("QuotedLiteralSegment"),
             optional=True,
         ),
-        Ref("CommentEqualsClauseSegment", optional=True),
         Sequence(
             "DBT_VERSION",
             Ref("EqualsSegment"),
-            Ref("NumericLiteralSegment"),
-            optional=True,
-        ),
-        Sequence(
-            "DEFAULT_TARGET",
-            Ref("EqualsSegment"),
-            Ref("ObjectReferenceSegment"),
+            Ref("QuotedLiteralSegment"),
             optional=True,
         ),
         Ref("ExternalAccessIntegrationsEqualsSegment", optional=True),
+        Sequence(
+            "ENVIRONMENT",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
+        Sequence(
+            "ENV_VARS",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        Ref("QuotedLiteralSegment"),
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                ),
+            ),
+            optional=True,
+        ),
+        Sequence(
+            "IMPORTS",
+            Ref("EqualsSegment"),
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        OneOf(
+                            Ref("QuotedLiteralSegment"),
+                            Ref("FunctionSegment"),
+                        ),
+                        Sequence(
+                            "AS",
+                            Ref("QuotedLiteralSegment"),
+                            optional=True,
+                        ),
+                    ),
+                ),
+            ),
+            optional=True,
+        ),
+        Sequence(
+            "WRITEBACK",
+            Ref("EqualsSegment"),
+            Ref("BooleanLiteralGrammar"),
+            optional=True,
+        ),
+        Sequence(
+            "PROJECT_ROOT",
+            Ref("EqualsSegment"),
+            Ref("QuotedLiteralSegment"),
+            optional=True,
+        ),
     )
 
 
@@ -6180,6 +8099,7 @@ class CreateUserSegment(BaseSegment):
                 Ref("EqualsSegment"),
                 Ref("BooleanLiteralGrammar"),
             ),
+            Ref("WorkloadIdentityPropertyGrammar"),
             Sequence(
                 "DAYS_TO_EXPIRY",
                 Ref("EqualsSegment"),
@@ -6217,7 +8137,9 @@ class CreateUserSegment(BaseSegment):
             Sequence(
                 "DEFAULT_SECONDARY_ROLES",
                 Ref("EqualsSegment"),
-                Bracketed(Ref("QuotedLiteralSegment")),
+                # An empty list (i.e. `()`) is valid and disables
+                # secondary roles for the user.
+                Bracketed(Ref("QuotedLiteralSegment", optional=True)),
             ),
             Sequence(
                 "MINS_TO_BYPASS_MFA",
@@ -6249,6 +8171,17 @@ class CreateUserSegment(BaseSegment):
                 ),
             ),
             Ref("CommentEqualsClauseSegment"),
+            # Object and session parameters, e.g. `ABORT_DETACHED_QUERY = FALSE`.
+            # The set of parameters is open-ended, so any name is accepted, as in
+            # `ALTER USER ... SET`. Spaces, commas or newlines may separate them.
+            # This must stay a single assignment, listed last: a run of them
+            # would outmatch, and so replace, the specific properties above.
+            Sequence(
+                Ref("CommaSegment", optional=True),
+                Ref("ParameterNameSegment"),
+                Ref("EqualsSegment"),
+                OneOf(Ref("LiteralGrammar"), Ref("ObjectReferenceSegment")),
+            ),
         ),
         Dedent,
     )
@@ -6267,9 +8200,27 @@ class CreateViewStatementSegment(ansi.CreateViewStatementSegment):
                 Ref("AlterOrReplaceGrammar", optional=True),
                 AnySetOf(
                     "SECURE",
-                    "RECURSIVE",
+                    # INTERACTIVE is only valid for materialized views.
+                    "INTERACTIVE",
                 ),
-                Ref("TemporaryGrammar", optional=True),
+                # RECURSIVE follows the temporary keywords in the documented
+                # syntax, but is also accepted before them. The two positions
+                # are exclusive so the keyword cannot appear twice.
+                OneOf(
+                    Sequence("RECURSIVE", Ref("TemporaryGrammar", optional=True)),
+                    Sequence(
+                        OneOf("LOCAL", "GLOBAL", optional=True),
+                        OneOf(
+                            Sequence(
+                                OneOf("TEMP", "TEMPORARY"),
+                                Ref.keyword("VOLATILE", optional=True),
+                            ),
+                            "VOLATILE",
+                        ),
+                        Ref.keyword("RECURSIVE", optional=True),
+                    ),
+                    optional=True,
+                ),
                 Sequence("MATERIALIZED", optional=True),
                 "VIEW",
                 Ref("IfNotExistsGrammar", optional=True),
@@ -6279,6 +8230,7 @@ class CreateViewStatementSegment(ansi.CreateViewStatementSegment):
                 AnySetOf(
                     "SECURE",
                     "RECURSIVE",
+                    "INTERACTIVE",
                 ),
                 Sequence("MATERIALIZED", optional=True),
                 "VIEW",
@@ -6309,6 +8261,7 @@ class CreateViewStatementSegment(ansi.CreateViewStatementSegment):
                             ),
                             optional=True,
                         ),
+                        Ref("ProjectionPolicyGrammar", optional=True),
                         Ref("TagBracketedEqualsSegment", optional=True),
                         Ref("CommentClauseSegment", optional=True),
                     ),
@@ -6325,14 +8278,26 @@ class CreateViewStatementSegment(ansi.CreateViewStatementSegment):
                     Delimited(Ref("ColumnReferenceSegment")),
                 ),
             ),
+            Ref("AggregationPolicyGrammar"),
+            Ref("JoinPolicyGrammar"),
+            Ref("ContactBracketedGrammar"),
+            Ref("CopyTagsGrammar"),
             Ref("TagBracketedEqualsSegment"),
             Sequence(
                 "CHANGE_TRACKING",
                 Ref("EqualsSegment"),
                 Ref("BooleanLiteralGrammar"),
             ),
+            # CLUSTER BY is only valid for materialized views, and it
+            # requires the parenthesised expression list.
+            Sequence(
+                "CLUSTER",
+                "BY",
+                Bracketed(Delimited(Ref("ExpressionSegment"))),
+            ),
             Sequence("COPY", "GRANTS"),
             Ref("CommentEqualsClauseSegment"),
+            Ref("DataMetricScheduleGrammar"),
         ),
         "AS",
         OptionallyBracketed(Ref("SelectableGrammar")),
@@ -6359,16 +8324,52 @@ class AlterViewStatementSegment(BaseSegment):
                 Ref("TableReferenceSegment"),
             ),
             Ref("CommentEqualsClauseSegment"),
-            Sequence(
-                "UNSET",
-                "COMMENT",
-            ),
-            Sequence(
-                OneOf("SET", "UNSET"),
-                "SECURE",
-            ),
             Sequence("SET", Ref("TagEqualsSegment")),
             Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            # ALTER VIEW ... SET <view_property> [ <view_property> ... ]
+            Sequence(
+                "SET",
+                AnySetOf(
+                    "SECURE",
+                    Sequence(
+                        "CHANGE_TRACKING",
+                        Ref("EqualsSegment"),
+                        Ref("BooleanLiteralGrammar"),
+                    ),
+                    Sequence(
+                        "CONTACT",
+                        Delimited(
+                            Sequence(
+                                Ref("PurposeGrammar"),
+                                Ref("EqualsSegment"),
+                                Ref("ObjectReferenceSegment"),
+                            ),
+                        ),
+                    ),
+                    Ref("CommentEqualsClauseSegment"),
+                    Sequence(
+                        "DATA_METRIC_SCHEDULE",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(
+                    "SECURE",
+                    "COMMENT",
+                    "DATA_METRIC_SCHEDULE",
+                    Sequence("CONTACT", Ref("PurposeGrammar")),
+                    Sequence("DCM", "PROJECT"),
+                ),
+            ),
+            # Aggregation and join policies
+            Ref("AggregationPolicyActionGrammar"),
+            Ref("JoinPolicyActionGrammar"),
+            Sequence("DROP", "ALL", "ROW", "ACCESS", "POLICIES"),
+            Ref("DataMetricFunctionActionSegment"),
             Delimited(
                 Sequence(
                     "ADD",
@@ -6395,21 +8396,8 @@ class AlterViewStatementSegment(BaseSegment):
                             Ref.keyword("COLUMN", optional=True),
                             Ref("ColumnReferenceSegment"),
                             OneOf(
-                                Sequence(
-                                    "SET",
-                                    "MASKING",
-                                    "POLICY",
-                                    Ref("FunctionNameSegment"),
-                                    Sequence(
-                                        "USING",
-                                        Bracketed(
-                                            Delimited(Ref("ColumnReferenceSegment"))
-                                        ),
-                                        optional=True,
-                                    ),
-                                    Ref.keyword("FORCE", optional=True),
-                                ),
-                                Sequence("UNSET", "MASKING", "POLICY"),
+                                Ref("MaskingPolicyActionGrammar"),
+                                Ref("ProjectionPolicyActionGrammar"),
                                 Sequence("SET", Ref("TagEqualsSegment")),
                             ),
                         ),
@@ -6449,11 +8437,37 @@ class AlterMaterializedViewStatementSegment(BaseSegment):
             "SUSPEND",
             "RESUME",
             Sequence(
-                OneOf("SET", "UNSET"),
-                OneOf(
+                "SET",
+                AnySetOf(
                     "SECURE",
                     Ref("CommentEqualsClauseSegment"),
                     Ref("TagEqualsSegment"),
+                    Sequence(
+                        "CONTACT",
+                        Delimited(
+                            Sequence(
+                                Ref("PurposeGrammar"),
+                                Ref("EqualsSegment"),
+                                Ref("ObjectReferenceSegment"),
+                            ),
+                        ),
+                    ),
+                    Sequence(
+                        "DATA_METRIC_SCHEDULE",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(
+                    "SECURE",
+                    "COMMENT",
+                    "DATA_METRIC_SCHEDULE",
+                    Sequence("TAG", Delimited(Ref("TagReferenceSegment"))),
+                    Sequence("CONTACT", Ref("PurposeGrammar")),
                 ),
             ),
         ),
@@ -6468,11 +8482,19 @@ class CreateFileFormatSegment(BaseSegment):
 
     type = "create_file_format_segment"
     match_grammar = Sequence(
-        "CREATE",
-        Ref("AlterOrReplaceGrammar", optional=True),
-        Sequence("FILE", "FORMAT"),
-        Ref("IfNotExistsGrammar", optional=True),
+        OneOf(
+            Sequence(
+                "CREATE",
+                Ref("AlterOrReplaceGrammar", optional=True),
+                Sequence("FILE", "FORMAT"),
+                Ref("IfNotExistsGrammar", optional=True),
+            ),
+            # DCM projects support DEFINE FILE FORMAT:
+            # https://docs.snowflake.com/en/user-guide/dcm-projects/dcm-projects-supported-entities
+            Sequence("DEFINE", "FILE", "FORMAT"),
+        ),
         Ref("ObjectReferenceSegment"),
+        Indent,
         # TYPE = <FILE_FORMAT> is included in below parameter segments.
         # It is valid syntax to have TYPE = <FILE_FORMAT> after other parameters.
         OneOf(
@@ -6490,6 +8512,7 @@ class CreateFileFormatSegment(BaseSegment):
             Ref("CommentEqualsClauseSegment"),
             optional=True,
         ),
+        Dedent,
     )
 
 
@@ -6509,6 +8532,7 @@ class AlterFileFormatSegment(BaseSegment):
             Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
             Sequence(
                 "SET",
+                Indent,
                 OneOf(
                     Ref("CsvFileFormatTypeParameters"),
                     Ref("JsonFileFormatTypeParameters"),
@@ -6517,14 +8541,15 @@ class AlterFileFormatSegment(BaseSegment):
                     Ref("ParquetFileFormatTypeParameters"),
                     Ref("XmlFileFormatTypeParameters"),
                 ),
+                Sequence(
+                    # Use a Sequence and include an optional CommaSegment here.
+                    # This allows a preceding comma when above parameters are delimited.
+                    Ref("CommaSegment", optional=True),
+                    Ref("CommentEqualsClauseSegment"),
+                    optional=True,
+                ),
+                Dedent,
             ),
-        ),
-        Sequence(
-            # Use a Sequence and include an optional CommaSegment here.
-            # This allows a preceding comma when above parameters are delimited.
-            Ref("CommaSegment", optional=True),
-            Ref("CommentEqualsClauseSegment"),
-            optional=True,
         ),
     )
 
@@ -6848,6 +8873,29 @@ class XmlFileFormatTypeParameters(BaseSegment):
     )
 
 
+class DefinePipeSegment(BaseSegment):
+    """A Snowflake DEFINE PIPE statement (specific to DCM projects).
+
+    All pipe properties supported by CREATE PIPE are available in DEFINE PIPE:
+    https://docs.snowflake.com/en/user-guide/dcm-projects/dcm-projects-supported-entities
+    https://docs.snowflake.com/en/sql-reference/sql/create-pipe
+    """
+
+    type = "define_pipe_statement"
+
+    match_grammar = Sequence(
+        "DEFINE",
+        "PIPE",
+        Ref("ObjectReferenceSegment"),
+        Indent,
+        Ref("PipePropertiesGrammar", optional=True),
+        Ref("CommentEqualsClauseSegment", optional=True),
+        "AS",
+        Ref("CopyIntoTableStatementSegment"),
+        Dedent,
+    )
+
+
 class AlterPipeSegment(BaseSegment):
     """A snowflake `Alter PIPE` statement.
 
@@ -7051,24 +9099,29 @@ class CreateExternalTableSegment(BaseSegment):
         "TABLE",
         Ref("IfNotExistsGrammar", optional=True),
         Ref("TableReferenceSegment"),
-        # Columns:
-        Bracketed(
-            Delimited(
-                Sequence(
-                    Ref("SingleIdentifierGrammar"),
-                    Ref("DatatypeSegment"),
-                    "AS",
-                    OptionallyBracketed(
-                        Sequence(
-                            Ref("ExpressionSegment"),
-                            Ref("InlineConstraintPropertiesSegment", optional=True),
+        OneOf(
+            # Columns:
+            Bracketed(
+                Delimited(
+                    Sequence(
+                        Ref("SingleIdentifierGrammar"),
+                        Ref("DatatypeSegment"),
+                        "AS",
+                        OptionallyBracketed(
                             Sequence(
-                                Ref.keyword("NOT", optional=True), "NULL", optional=True
-                            ),
-                        )
-                    ),
-                )
+                                Ref("ExpressionSegment"),
+                                Ref("InlineConstraintPropertiesSegment", optional=True),
+                                Sequence(
+                                    Ref.keyword("NOT", optional=True),
+                                    "NULL",
+                                    optional=True,
+                                ),
+                            )
+                        ),
+                    )
+                ),
             ),
+            Sequence("USING", "TEMPLATE", Ref("SelectableGrammar")),
             optional=True,
         ),
         # The use of AnySetOf is not strictly correct here, because LOCATION and
@@ -7122,14 +9175,178 @@ class CreateExternalTableSegment(BaseSegment):
                 "USER_SPECIFIED",
             ),
             Sequence(
-                Sequence("WITH", optional=True),
+                "TABLE_FORMAT",
+                Ref("EqualsSegment"),
+                "DELTA",
+            ),
+            Sequence(
+                Ref.keyword("WITH", optional=True),
                 "ROW",
                 "ACCESS",
                 "POLICY",
                 Ref("ObjectReferenceSegment"),
+                "ON",
+                Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
             ),
             Ref("TagBracketedEqualsSegment"),
             Ref("CommentEqualsClauseSegment"),
+            Ref("ContactBracketedGrammar"),
+        ),
+    )
+
+
+class SemanticViewObjectReferenceSegment(BaseSegment):
+    """The one-, two-, or three-part name of a semantic view."""
+
+    type = "semantic_view_object_reference"
+    match_grammar = Sequence(
+        Ref("SingleIdentifierGrammar"),
+        AnyNumberOf(
+            Sequence(
+                Ref("DotSegment"),
+                Ref("SingleIdentifierGrammar"),
+                allow_gaps=False,
+            ),
+            max_times=2,
+        ),
+        allow_gaps=False,
+    )
+
+
+class SemanticViewFieldReferenceSegment(BaseSegment):
+    """An optionally logical-table-qualified semantic field or wildcard."""
+
+    type = "semantic_view_field_reference"
+    match_grammar = OneOf(
+        Sequence(
+            Ref("SingleIdentifierGrammar"),
+            Ref("DotSegment"),
+            OneOf(Ref("SingleIdentifierGrammar"), Ref("StarSegment")),
+            allow_gaps=False,
+        ),
+        Ref("SingleIdentifierGrammar"),
+    )
+
+
+class SemanticViewExpressionSegment(BaseSegment):
+    """An expression over fields in a semantic view."""
+
+    type = "semantic_view_expression"
+    match_grammar = OneOf(
+        Ref("SemanticViewFieldReferenceSegment"),
+        Ref("ExpressionSegment"),
+    )
+
+
+class SemanticViewMetricSegment(BaseSegment):
+    """A metric expression with an optional output alias."""
+
+    type = "semantic_view_metric"
+    match_grammar = Sequence(
+        Ref("SemanticViewExpressionSegment"),
+        Ref(
+            "AliasExpressionSegment",
+            exclude=OneOf("METRICS", "FACTS", "DIMENSIONS", "WHERE"),
+            optional=True,
+        ),
+    )
+
+
+class SemanticViewFactSegment(BaseSegment):
+    """A fact expression in a semantic-view query."""
+
+    type = "semantic_view_fact"
+    match_grammar = Ref("SemanticViewExpressionSegment")
+
+
+class SemanticViewDimensionSegment(BaseSegment):
+    """A dimension expression with an optional output alias."""
+
+    type = "semantic_view_dimension"
+    match_grammar = Sequence(
+        Ref("SemanticViewExpressionSegment"),
+        Ref(
+            "AliasExpressionSegment",
+            exclude=OneOf("METRICS", "FACTS", "DIMENSIONS", "WHERE"),
+            optional=True,
+        ),
+    )
+
+
+class SemanticViewMetricsClauseSegment(BaseSegment):
+    """The METRICS clause of a semantic-view query."""
+
+    type = "semantic_view_metrics_clause"
+    match_grammar = Sequence(
+        "METRICS",
+        Delimited(Ref("SemanticViewMetricSegment")),
+    )
+
+
+class SemanticViewFactsClauseSegment(BaseSegment):
+    """The FACTS clause of a semantic-view query."""
+
+    type = "semantic_view_facts_clause"
+    match_grammar = Sequence(
+        "FACTS",
+        Delimited(Ref("SemanticViewFactSegment")),
+    )
+
+
+class SemanticViewDimensionsClauseSegment(BaseSegment):
+    """The DIMENSIONS clause of a semantic-view query."""
+
+    type = "semantic_view_dimensions_clause"
+    match_grammar = Sequence(
+        "DIMENSIONS",
+        Delimited(Ref("SemanticViewDimensionSegment")),
+    )
+
+
+class SemanticViewWhereClauseSegment(BaseSegment):
+    """The pre-aggregation predicate of a semantic-view query."""
+
+    type = "semantic_view_where_clause"
+    match_grammar = Sequence(
+        "WHERE",
+        ImplicitIndent,
+        Ref("ExpressionSegment"),
+    )
+
+
+class SemanticViewSegment(BaseSegment):
+    """A Snowflake SEMANTIC_VIEW query in a FROM clause.
+
+    https://docs.snowflake.com/en/sql-reference/constructs/semantic_view
+    """
+
+    type = "semantic_view"
+    match_grammar = Sequence(
+        "SEMANTIC_VIEW",
+        Bracketed(
+            Ref("SemanticViewObjectReferenceSegment"),
+            OneOf(
+                Ref("SemanticViewMetricsClauseSegment"),
+                Ref("SemanticViewFactsClauseSegment"),
+                Ref("SemanticViewDimensionsClauseSegment"),
+                Sequence(
+                    Ref("SemanticViewMetricsClauseSegment"),
+                    Ref("SemanticViewDimensionsClauseSegment"),
+                ),
+                Sequence(
+                    Ref("SemanticViewDimensionsClauseSegment"),
+                    Ref("SemanticViewMetricsClauseSegment"),
+                ),
+                Sequence(
+                    Ref("SemanticViewFactsClauseSegment"),
+                    Ref("SemanticViewDimensionsClauseSegment"),
+                ),
+                Sequence(
+                    Ref("SemanticViewDimensionsClauseSegment"),
+                    Ref("SemanticViewFactsClauseSegment"),
+                ),
+            ),
+            Ref("SemanticViewWhereClauseSegment", optional=True),
         ),
     )
 
@@ -7138,8 +9355,12 @@ class TableExpressionSegment(ansi.TableExpressionSegment):
     """The main table expression e.g. within a FROM clause."""
 
     match_grammar = OneOf(
+        Ref("SemanticViewSegment"),
         Ref("BareFunctionSegment"),
-        Ref("FunctionSegment"),
+        Ref(
+            "FunctionSegment",
+            exclude=Sequence("SEMANTIC_VIEW", Ref("StartBracketSegment")),
+        ),
         Ref("TableReferenceSegment"),
         # Nested Selects
         Bracketed(Ref("SelectableGrammar")),
@@ -7249,6 +9470,7 @@ class CopyIntoTableStatementSegment(BaseSegment):
             OneOf(
                 Ref("StorageLocation"),
                 Bracketed(Ref("SelectStatementSegment")),
+                Ref("FunctionSegment"),
             ),
             optional=True,
         ),
@@ -7284,6 +9506,12 @@ class CopyIntoTableStatementSegment(BaseSegment):
             # We explode the CopyOptionsSegments because the AnySetOf may appear in any
             # order for these other elements as well.
             *CopyOptionsSegment._copy_options_matchables,
+            # Only valid when loading into a table.
+            Sequence(
+                "LOAD_MODE",
+                Ref("EqualsSegment"),
+                OneOf("FULL_INGEST", "ADD_FILES_COPY"),
+            ),
         ),
         Sequence(
             "VALIDATION_MODE",
@@ -7599,182 +9827,22 @@ class CreateStageSegment(BaseSegment):
                     ),
                     OneOf(
                         # External S3 stage
-                        Sequence(
-                            Ref("S3ExternalStageParameters", optional=True),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("S3ExternalStageOptionsGrammar"),
                         # External GCS stage
-                        Sequence(
-                            Ref("GCSExternalStageParameters", optional=True),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                    Sequence(
-                                        "NOTIFICATION_INTEGRATION",
-                                        Ref("EqualsSegment"),
-                                        OneOf(
-                                            Ref("NakedIdentifierSegment"),
-                                            Ref("QuotedLiteralSegment"),
-                                        ),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("GCSExternalStageOptionsGrammar"),
                         # External Azure Blob Storage stage
-                        Sequence(
-                            Ref(
-                                "AzureBlobStorageExternalStageParameters", optional=True
-                            ),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                    Sequence(
-                                        "NOTIFICATION_INTEGRATION",
-                                        Ref("EqualsSegment"),
-                                        OneOf(
-                                            Ref("NakedIdentifierSegment"),
-                                            Ref("QuotedLiteralSegment"),
-                                        ),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("AzureBlobStorageExternalStageOptionsGrammar"),
                         optional=True,
                     ),
                 ),
                 Sequence(
                     OneOf(
                         # External S3 stage
-                        Sequence(
-                            Ref("S3ExternalStageParameters", optional=True),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("S3ExternalStageOptionsGrammar"),
                         # External GCS stage
-                        Sequence(
-                            Ref("GCSExternalStageParameters", optional=True),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                    Sequence(
-                                        "NOTIFICATION_INTEGRATION",
-                                        Ref("EqualsSegment"),
-                                        OneOf(
-                                            Ref("NakedIdentifierSegment"),
-                                            Ref("QuotedLiteralSegment"),
-                                        ),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("GCSExternalStageOptionsGrammar"),
                         # External Azure Blob Storage stage
-                        Sequence(
-                            Ref(
-                                "AzureBlobStorageExternalStageParameters", optional=True
-                            ),
-                            Sequence(
-                                "DIRECTORY",
-                                Ref("EqualsSegment"),
-                                Bracketed(
-                                    Sequence(
-                                        "ENABLE",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                    ),
-                                    Sequence(
-                                        "AUTO_REFRESH",
-                                        Ref("EqualsSegment"),
-                                        Ref("BooleanLiteralGrammar"),
-                                        optional=True,
-                                    ),
-                                    Sequence(
-                                        "NOTIFICATION_INTEGRATION",
-                                        Ref("EqualsSegment"),
-                                        OneOf(
-                                            Ref("NakedIdentifierSegment"),
-                                            Ref("QuotedLiteralSegment"),
-                                        ),
-                                        optional=True,
-                                    ),
-                                ),
-                                optional=True,
-                            ),
-                        ),
+                        Ref("AzureBlobStorageExternalStageOptionsGrammar"),
                         optional=True,
                     ),
                     "URL",
@@ -7805,7 +9873,11 @@ class CreateStageSegment(BaseSegment):
 
 
 class DefineStageSegment(BaseSegment):
-    """A Snowflake DEFINE STAGE statement (specific to DCM projects)."""
+    """A Snowflake DEFINE STAGE statement (specific to DCM projects).
+
+    DCM projects support both internal and external stages:
+    https://docs.snowflake.com/en/user-guide/dcm-projects/dcm-projects-supported-entities
+    """
 
     type = "define_stage_statement"
 
@@ -7814,20 +9886,59 @@ class DefineStageSegment(BaseSegment):
         "STAGE",
         Ref("ObjectReferenceSegment"),
         Indent,
-        # Only internal stages supported in DCM projects currently
-        Sequence(
-            Ref("InternalStageParameters", optional=True),
+        OneOf(
+            # Internal stages
             Sequence(
-                "DIRECTORY",
-                Ref("EqualsSegment"),
-                Bracketed(
-                    Sequence(
-                        "ENABLE",
-                        Ref("EqualsSegment"),
-                        Ref("BooleanLiteralGrammar"),
-                    )
+                Ref("InternalStageParameters", optional=True),
+                Sequence(
+                    "DIRECTORY",
+                    Ref("EqualsSegment"),
+                    Bracketed(
+                        Sequence(
+                            "ENABLE",
+                            Ref("EqualsSegment"),
+                            Ref("BooleanLiteralGrammar"),
+                        )
+                    ),
+                    optional=True,
                 ),
                 optional=True,
+            ),
+            # External stages, with each cloud's parameters bound to its
+            # URL scheme (mirroring CreateStageSegment)
+            Sequence(
+                "URL",
+                Ref("EqualsSegment"),
+                OneOf(
+                    # External S3 stage
+                    Sequence(
+                        Ref("S3Path"),
+                        Ref("S3ExternalStageOptionsGrammar", optional=True),
+                    ),
+                    # External GCS stage
+                    Sequence(
+                        Ref("GCSPath"),
+                        Ref("GCSExternalStageOptionsGrammar", optional=True),
+                    ),
+                    # External Azure Blob Storage stage
+                    Sequence(
+                        Ref("AzureBlobStoragePath"),
+                        Ref(
+                            "AzureBlobStorageExternalStageOptionsGrammar", optional=True
+                        ),
+                    ),
+                    # Variable URLs: the cloud is unknown, so accept any
+                    # cloud's parameter set
+                    Sequence(
+                        Ref("ReferencedVariableNameSegment"),
+                        OneOf(
+                            Ref("S3ExternalStageOptionsGrammar"),
+                            Ref("GCSExternalStageOptionsGrammar"),
+                            Ref("AzureBlobStorageExternalStageOptionsGrammar"),
+                            optional=True,
+                        ),
+                    ),
+                ),
             ),
             optional=True,
         ),
@@ -7940,33 +10051,44 @@ class CreateStreamStatementSegment(BaseSegment):
     type = "create_stream_statement"
 
     match_grammar = Sequence(
-        "CREATE",
-        Ref("OrReplaceGrammar", optional=True),
-        "STREAM",
-        Ref("IfNotExistsGrammar", optional=True),
+        OneOf(
+            Sequence(
+                "CREATE",
+                Ref("AlterOrReplaceGrammar", optional=True),
+                "STREAM",
+                Ref("IfNotExistsGrammar", optional=True),
+            ),
+            Sequence("DEFINE", "STREAM"),
+        ),
         Ref("ObjectReferenceSegment"),
+        Ref("TagBracketedEqualsSegment", optional=True),
         Sequence("COPY", "GRANTS", optional=True),
         "ON",
         OneOf(
             Sequence(
-                OneOf("TABLE", "VIEW"),
+                OneOf(
+                    "TABLE",
+                    "VIEW",
+                    Sequence("DYNAMIC", "TABLE"),
+                    Sequence("EVENT", "TABLE"),
+                ),
                 Ref("ObjectReferenceSegment"),
                 OneOf(
                     Ref("FromAtExpressionSegment"),
                     Ref("FromBeforeExpressionSegment"),
                     optional=True,
                 ),
-                Sequence(
-                    "APPEND_ONLY",
-                    Ref("EqualsSegment"),
-                    Ref("BooleanLiteralGrammar"),
-                    optional=True,
-                ),
-                Sequence(
-                    "SHOW_INITIAL_ROWS",
-                    Ref("EqualsSegment"),
-                    Ref("BooleanLiteralGrammar"),
-                    optional=True,
+                AnySetOf(
+                    Sequence(
+                        "APPEND_ONLY",
+                        Ref("EqualsSegment"),
+                        Ref("BooleanLiteralGrammar"),
+                    ),
+                    Sequence(
+                        "SHOW_INITIAL_ROWS",
+                        Ref("EqualsSegment"),
+                        Ref("BooleanLiteralGrammar"),
+                    ),
                 ),
             ),
             Sequence(
@@ -7991,6 +10113,46 @@ class CreateStreamStatementSegment(BaseSegment):
             ),
         ),
         Ref("CommentEqualsClauseSegment", optional=True),
+    )
+
+
+class CreateNotebookStatementSegment(BaseSegment):
+    """A Snowflake `CREATE NOTEBOOK` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-notebook
+    """
+
+    type = "create_notebook_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "NOTEBOOK",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        AnySetOf(
+            Sequence("FROM", Ref("QuotedLiteralSegment")),
+            Sequence("MAIN_FILE", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Ref("CommentEqualsClauseSegment"),
+            Sequence(
+                "QUERY_WAREHOUSE",
+                Ref("EqualsSegment"),
+                OneOf(Ref("ObjectReferenceSegment"), Ref("QuotedLiteralSegment")),
+            ),
+            Sequence(
+                "IDLE_AUTO_SHUTDOWN_TIME_SECONDS",
+                Ref("EqualsSegment"),
+                Ref("NumericLiteralSegment"),
+            ),
+            Sequence("RUNTIME_NAME", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Sequence("COMPUTE_POOL", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+            Sequence(
+                "WAREHOUSE",
+                Ref("EqualsSegment"),
+                OneOf(Ref("ObjectReferenceSegment"), Ref("QuotedLiteralSegment")),
+            ),
+            optional=True,
+        ),
     )
 
 
@@ -8054,6 +10216,11 @@ class CreateCortexSearchServiceStatementSegment(BaseSegment):
         Sequence(
             "ON",
             Ref("ColumnReferenceSegment"),
+        ),
+        Sequence(
+            Ref("PrimaryKeyGrammar"),
+            Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+            optional=True,
         ),
         Sequence(
             "ATTRIBUTES",
@@ -8171,6 +10338,49 @@ class AlterStreamlitStatementSegment(BaseSegment):
     )
 
 
+class AlterNotebookStatementSegment(BaseSegment):
+    """A Snowflake `ALTER NOTEBOOK` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-notebook
+    """
+
+    type = "alter_notebook_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "NOTEBOOK",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "SET",
+                AnySetOf(
+                    Ref("CommentEqualsClauseSegment"),
+                    Sequence(
+                        "QUERY_WAREHOUSE",
+                        Ref("EqualsSegment"),
+                        OneOf(
+                            Ref("ObjectReferenceSegment"), Ref("QuotedLiteralSegment")
+                        ),
+                    ),
+                    Sequence(
+                        "IDLE_AUTO_SHUTDOWN_TIME_SECONDS",
+                        Ref("EqualsSegment"),
+                        Ref("NumericLiteralSegment"),
+                    ),
+                    Ref("SecretsEqualsSegment"),
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(OneOf("QUERY_WAREHOUSE", "COMMENT")),
+            ),
+        ),
+    )
+
+
 class AlterCortexSearchServiceStatementSegment(BaseSegment):
     """A Snowflake `ALTER CORTEX SEARCH SERVICE` statement.
 
@@ -8187,8 +10397,9 @@ class AlterCortexSearchServiceStatementSegment(BaseSegment):
         OneOf(
             Sequence(
                 OneOf("SUSPEND", "RESUME"),
-                OneOf("INDEXING", "SERVING"),
+                OneOf("INDEXING", "SERVING", optional=True),
             ),
+            "REFRESH",
             Sequence(
                 "SET",
                 AnySetOf(
@@ -8207,9 +10418,16 @@ class AlterCortexSearchServiceStatementSegment(BaseSegment):
                         Ref("DynamicTableTargetLagSegment"),
                         optional=True,
                     ),
+                    Sequence(
+                        Ref("PrimaryKeyGrammar"),
+                        Ref("EqualsSegment"),
+                        Bracketed(Delimited(Ref("ColumnReferenceSegment"))),
+                        optional=True,
+                    ),
                     Ref("CommentEqualsClauseSegment", optional=True),
                 ),
             ),
+            Sequence("UNSET", Ref("PrimaryKeyGrammar")),
             Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
             Sequence(
                 "ADD",
@@ -8237,6 +10455,7 @@ class ShowStatementSegment(BaseSegment):
     """
 
     _object_types_plural = OneOf(
+        "ALERTS",
         "PARAMETERS",
         Sequence("GLOBAL", "ACCOUNTS"),
         "REGIONS",
@@ -8256,27 +10475,46 @@ class ShowStatementSegment(BaseSegment):
         "WAREHOUSES",
         "DATABASES",
         Sequence(
-            OneOf("API", "NOTIFICATION", "SECURITY", "STORAGE", optional=True),
+            OneOf(
+                "API",
+                "CATALOG",
+                Sequence("EXTERNAL", "ACCESS"),
+                "NOTIFICATION",
+                "SECURITY",
+                "STORAGE",
+                optional=True,
+            ),
             "INTEGRATIONS",
         ),
         "SCHEMAS",
         "OBJECTS",
-        "TABLES",
-        Sequence("EXTERNAL", "TABLES"),
+        Sequence(
+            OneOf("DYNAMIC", "EXTERNAL", "ICEBERG", "HYBRID", "EVENT", optional=True),
+            "TABLES",
+        ),
         "VIEWS",
         Sequence("MATERIALIZED", "VIEWS"),
         Sequence("MASKING", "POLICIES"),
+        Sequence("AGGREGATION", "POLICIES"),
+        Sequence("PROJECTION", "POLICIES"),
         "COLUMNS",
         Sequence("FILE", "FORMATS"),
         "SEQUENCES",
+        "SECRETS",
         "STAGES",
         "PIPES",
         "STREAMS",
         "STREAMLITS",
+        "MODELS",
+        "NOTEBOOKS",
+        "CONNECTIONS",
+        Sequence("MANAGED", "ACCOUNTS"),
+        Sequence("PRIMARY", "KEYS"),
         "TASKS",
         "WORKSPACES",
         "DEPLOYMENTS",
         Sequence("DBT", "PROJECTS"),
+        Sequence("MCP", "SERVERS"),
         Sequence("DCM", "PROJECTS"),
         Sequence("USER", "FUNCTIONS"),
         Sequence("EXTERNAL", "FUNCTIONS"),
@@ -8285,12 +10523,32 @@ class ShowStatementSegment(BaseSegment):
         Sequence("EXTERNAL", "VOLUMES"),
         Sequence("PASSWORD", "POLICIES"),
         Sequence("CORTEX", "SEARCH", "SERVICES"),
+        Sequence("GIT", OneOf("BRANCHES", "TAGS", "REPOSITORIES")),
+        Sequence("IMAGE", "REPOSITORIES"),
+        "IMAGES",
         Sequence("RESOURCE", "MONITORS"),
+        Sequence("COMPUTE", "POOLS"),
+        Sequence("STORAGE", "LIFECYCLE", "POLICIES"),
+        "TAGS",
+        Sequence("ROW", "ACCESS", "POLICIES"),
+        Sequence(
+            OneOf("AUTHENTICATION", "JOIN", "PACKAGES", "PRIVACY", "SESSION"),
+            "POLICIES",
+        ),
+        Sequence("DATA", "METRIC", "FUNCTIONS"),
+        Sequence("NETWORK", "RULES"),
     )
 
     _object_scope_types = OneOf(
         "ACCOUNT",
         "SESSION",
+        # Unlike the scopes below, APPLICATION and APPLICATION PACKAGE always
+        # require the object name.
+        Sequence(
+            "APPLICATION",
+            Ref.keyword("PACKAGE", optional=True),
+            Ref("ObjectReferenceSegment"),
+        ),
         Sequence(
             OneOf(
                 "DATABASE",
@@ -8305,6 +10563,8 @@ class ShowStatementSegment(BaseSegment):
                 "WORKSPACE",
                 Sequence("DBT", "PROJECT"),
                 Sequence("DCM", "PROJECT"),
+                Sequence("GIT", "REPOSITORY"),
+                Sequence("IMAGE", "REPOSITORY"),
             ),
             Ref("ObjectReferenceSegment", optional=True),
         ),
@@ -8318,6 +10578,13 @@ class ShowStatementSegment(BaseSegment):
         _object_types_plural,
         OneOf("HISTORY", optional=True),
         Sequence("LIKE", Ref("QuotedLiteralSegment"), optional=True),
+        # Some SHOW commands (e.g. ROW ACCESS / MASKING POLICIES) document LIMIT
+        # before the IN clause, others after it, so both positions are accepted.
+        Sequence(
+            Ref("LimitClauseSegment"),
+            Sequence("FROM", Ref("QuotedLiteralSegment"), optional=True),
+            optional=True,
+        ),
         Sequence(
             OneOf("ON", "TO", "OF", "IN"),
             OneOf(
@@ -8369,7 +10636,11 @@ class AlterAccountStatementSegment(BaseSegment):
                 "SET",
                 "RESOURCE_MONITOR",
                 Ref("EqualsSegment"),
-                Ref("NakedIdentifierSegment"),
+                OneOf(
+                    Ref("NakedIdentifierSegment"),
+                    Ref("QuotedIdentifierSegment"),
+                    Ref("QuotedLiteralSegment"),
+                ),
             ),
             Sequence(
                 "SET",
@@ -8459,16 +10730,43 @@ class AlterUserStatementSegment(BaseSegment):
                 "INTEGRATION",
                 Ref("ObjectReferenceSegment"),
             ),
+            # ALTER USER ... SET { AUTHENTICATION | PASSWORD | SESSION } POLICY
+            # https://docs.snowflake.com/en/sql-reference/sql/alter-user
+            Sequence(
+                "SET",
+                OneOf("AUTHENTICATION", "PASSWORD", "SESSION"),
+                "POLICY",
+                Ref("ObjectReferenceSegment"),
+                Ref.keyword("FORCE", optional=True),
+            ),
+            Sequence(
+                "UNSET",
+                OneOf("AUTHENTICATION", "PASSWORD", "SESSION"),
+                "POLICY",
+            ),
+            Sequence("SET", Ref("WorkloadIdentityPropertyGrammar")),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
             # Snowflake supports the SET command with space delimited parameters, but
             # it also supports using commas which is better supported by `Delimited`, so
             # we will just use that.
             Sequence(
                 "SET",
                 OptionallyDelimited(
-                    Sequence(
-                        Ref("ParameterNameSegment"),
-                        Ref("EqualsSegment"),
-                        OneOf(Ref("LiteralGrammar"), Ref("ObjectReferenceSegment")),
+                    OneOf(
+                        # DEFAULT_SECONDARY_ROLES takes a bracketed list rather
+                        # than a plain literal, e.g. `('ALL')` or `()` (an
+                        # empty list disables secondary roles for the user).
+                        Sequence(
+                            "DEFAULT_SECONDARY_ROLES",
+                            Ref("EqualsSegment"),
+                            Bracketed(Ref("QuotedLiteralSegment", optional=True)),
+                        ),
+                        Sequence(
+                            Ref("ParameterNameSegment"),
+                            Ref("EqualsSegment"),
+                            OneOf(Ref("LiteralGrammar"), Ref("ObjectReferenceSegment")),
+                        ),
                     ),
                 ),
             ),
@@ -8521,6 +10819,32 @@ class CreateDatabaseRoleStatementSegment(BaseSegment):
             Sequence("DEFINE", "DATABASE", "ROLE"),
         ),
         Ref("DatabaseRoleReferenceSegment"),
+        Ref(
+            "CommentEqualsClauseSegment",
+            optional=True,
+        ),
+    )
+
+
+class CreateApplicationRoleStatementSegment(BaseSegment):
+    """A `CREATE APPLICATION ROLE` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-application-role
+    """
+
+    type = "create_application_role_statement"
+    match_grammar = Sequence(
+        OneOf(
+            Sequence(
+                "CREATE",
+                Ref("AlterOrReplaceGrammar", optional=True),
+                "APPLICATION",
+                "ROLE",
+                Ref("IfNotExistsGrammar", optional=True),
+            ),
+            Sequence("DEFINE", "APPLICATION", "ROLE"),
+        ),
+        Ref("ApplicationRoleReferenceSegment"),
         Ref(
             "CommentEqualsClauseSegment",
             optional=True,
@@ -8597,8 +10921,8 @@ class CreateResourceMonitorStatementSegment(BaseSegment):
     match_grammar = Sequence(
         "CREATE",
         Ref("OrReplaceGrammar", optional=True),
-        Ref("IfNotExistsGrammar", optional=True),
         Sequence("RESOURCE", "MONITOR"),
+        Ref("IfNotExistsGrammar", optional=True),
         Ref("ObjectReferenceSegment"),
         "WITH",
         Ref("ResourceMonitorOptionsSegment"),
@@ -8758,12 +11082,20 @@ class AlterTaskStatementSegment(BaseSegment):
             Ref("AlterTaskSpecialSetClauseSegment"),
             Ref("AlterTaskSetClauseSegment"),
             Ref("AlterTaskUnsetClauseSegment"),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
             Sequence(
                 "MODIFY",
                 "AS",
-                ansi.ExplainStatementSegment.explainable_stmt,
+                OneOf(
+                    ansi.ExplainStatementSegment.explainable_stmt,
+                    # The task body may also be a Snowflake Scripting block or
+                    # any other statement accepted by CREATE TASK.
+                    Ref("StatementSegment"),
+                ),
             ),
-            Sequence("MODIFY", "WHEN", Ref("BooleanLiteralGrammar")),
+            Sequence("MODIFY", "WHEN", Ref("TaskExpressionSegment")),
+            Sequence("REMOVE", "WHEN"),
         ),
     )
 
@@ -8795,7 +11127,10 @@ class AlterTaskSpecialSetClauseSegment(BaseSegment):
             Sequence(
                 "SCHEDULE",
                 Ref("EqualsSegment"),
-                Ref("QuotedLiteralSegment"),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("ReferencedVariableNameSegment"),
+                ),
                 optional=True,
             ),
             Sequence(
@@ -8804,6 +11139,24 @@ class AlterTaskSpecialSetClauseSegment(BaseSegment):
                 Ref("BooleanLiteralGrammar"),
                 optional=True,
             ),
+            Sequence(
+                "OVERLAP_POLICY",
+                Ref("EqualsSegment"),
+                OneOf("NO_OVERLAP", "ALLOW_CHILD_OVERLAP", "ALLOW_ALL_OVERLAP"),
+                optional=True,
+            ),
+            Sequence(
+                "CONTACT",
+                Delimited(
+                    Sequence(
+                        Ref("PurposeGrammar"),
+                        Ref("EqualsSegment"),
+                        Ref("ObjectReferenceSegment"),
+                    ),
+                ),
+                optional=True,
+            ),
+            AnyNumberOf(Ref("TaskIdentifierValuedParameterGrammar")),
             min_times=1,
         ),
     )
@@ -8825,13 +11178,16 @@ class AlterTaskSetClauseSegment(BaseSegment):
     match_grammar = Sequence(
         "SET",
         Delimited(
-            Sequence(
-                Ref("ParameterNameSegment"),
-                Ref("EqualsSegment"),
-                OneOf(
-                    Ref("BooleanLiteralGrammar"),
-                    Ref("QuotedLiteralSegment"),
-                    Ref("NumericLiteralSegment"),
+            OneOf(
+                Ref("TaskIdentifierValuedParameterGrammar"),
+                Sequence(
+                    Ref("ParameterNameSegment"),
+                    Ref("EqualsSegment"),
+                    OneOf(
+                        Ref("BooleanLiteralGrammar"),
+                        Ref("QuotedLiteralSegment"),
+                        Ref("NumericLiteralSegment"),
+                    ),
                 ),
             ),
         ),
@@ -8871,6 +11227,7 @@ class ExecuteImmediateClauseSegment(BaseSegment):
 
     EXECUTE IMMEDIATE
         FROM { absoluteFilePath | relativeFilePath }
+        [ USING ( <key> => <value> [ , <key> => <value> ... ] ) ]
     ```
 
     https://docs.snowflake.com/en/sql-reference/sql/execute-immediate
@@ -8882,21 +11239,48 @@ class ExecuteImmediateClauseSegment(BaseSegment):
     match_grammar = Sequence(
         "EXECUTE",
         "IMMEDIATE",
-        Ref.keyword("FROM", optional=True),
         OneOf(
-            Ref("QuotedLiteralSegment"),
-            Ref("ReferencedVariableNameSegment"),
-            Ref("StorageLocation"),
             Sequence(
-                Ref("ColonPrefixSegment"),
-                Ref("LocalVariableNameSegment"),
+                "FROM",
+                OneOf(
+                    Ref("StorageLocation"),
+                    Ref("QuotedLiteralSegment"),
+                ),
             ),
+            # A string literal, session/local variable, or any expression
+            # that evaluates to a SQL statement string (e.g. built up via
+            # concatenation with `||`).
+            Ref("ExpressionSegment"),
         ),
         Sequence(
             "USING",
-            Bracketed(Delimited(Ref("LocalVariableNameSegment"))),
+            Bracketed(
+                Delimited(
+                    OneOf(
+                        # The `EXECUTE IMMEDIATE FROM ...` form takes
+                        # `key => value` template parameters rather than
+                        # bind variables.
+                        Ref("NamedParameterExpressionSegment"),
+                        Ref("LocalVariableNameSegment"),
+                    )
+                )
+            ),
             optional=True,
         ),
+    )
+
+
+class ExecuteAlertStatementSegment(BaseSegment):
+    """Snowflake's `EXECUTE ALERT` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/execute-alert
+    """
+
+    type = "execute_alert_statement"
+    match_grammar = Sequence(
+        "EXECUTE",
+        "ALERT",
+        Ref("ObjectReferenceSegment"),
     )
 
 
@@ -8904,7 +11288,9 @@ class ExecuteTaskClauseSegment(BaseSegment):
     """Snowflake's EXECUTE TASK clause.
 
     ```
-        EXECUTE TASK <name>
+        EXECUTE TASK <name> [ USING CONFIG = <configuration_string> ]
+        EXECUTE TASK <name> RETRY LAST
+        EXECUTE TASK <name> RETRY GRAPH RUN GROUP '<graph_run_group_id>'
     ```
 
     https://docs.snowflake.com/en/sql-reference/sql/execute-task
@@ -8915,6 +11301,47 @@ class ExecuteTaskClauseSegment(BaseSegment):
         "EXECUTE",
         "TASK",
         Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence(
+                "USING",
+                "CONFIG",
+                Ref("EqualsSegment"),
+                OneOf(
+                    Ref("QuotedLiteralSegment"),
+                    Ref("DollarQuotedUDFBody"),
+                ),
+            ),
+            Sequence("RETRY", "LAST"),
+            Sequence(
+                "RETRY",
+                "GRAPH",
+                "RUN",
+                "GROUP",
+                Ref("QuotedLiteralSegment"),
+            ),
+            optional=True,
+        ),
+    )
+
+
+class ExecuteNotebookStatementSegment(BaseSegment):
+    """A Snowflake `EXECUTE NOTEBOOK` statement.
+
+    ```
+        EXECUTE NOTEBOOK <name>( [ '<parameter_string>' [ , ... ] ] )
+    ```
+
+    https://docs.snowflake.com/en/sql-reference/sql/execute-notebook
+    """
+
+    type = "execute_notebook_statement"
+    match_grammar = Sequence(
+        "EXECUTE",
+        "NOTEBOOK",
+        Ref("ObjectReferenceSegment"),
+        Bracketed(
+            Delimited(Ref("QuotedLiteralSegment"), optional=True),
+        ),
     )
 
 
@@ -8971,8 +11398,10 @@ class DeleteStatementSegment(BaseSegment):
     match_grammar = Sequence(
         "DELETE",
         "FROM",
+        Indent,
         Ref("TableReferenceSegment"),
         Ref("AliasExpressionSegment", optional=True),
+        Dedent,
         Sequence(
             "USING",
             Indent,
@@ -8999,6 +11428,17 @@ class DescribeStatementSegment(BaseSegment):
     match_grammar = Sequence(
         OneOf("DESCRIBE", "DESC"),
         OneOf(
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-agent
+            Sequence(
+                Sequence("AS", "RESOURCE", optional=True),
+                "AGENT",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-alert
+            Sequence(
+                "ALERT",
+                Ref("ObjectReferenceSegment"),
+            ),
             # https://docs.snowflake.com/en/sql-reference/sql/desc-result.html
             Sequence(
                 "RESULT",
@@ -9011,6 +11451,12 @@ class DescribeStatementSegment(BaseSegment):
             Sequence(
                 "NETWORK",
                 "POLICY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-network-rule
+            Sequence(
+                "NETWORK",
+                "RULE",
                 Ref("ObjectReferenceSegment"),
             ),
             # https://docs.snowflake.com/en/sql-reference/sql/desc-share.html
@@ -9028,6 +11474,12 @@ class DescribeStatementSegment(BaseSegment):
                 "USER",
                 Ref("ObjectReferenceSegment"),
             ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-compute-pool
+            Sequence(
+                "COMPUTE",
+                "POOL",
+                Ref("ObjectReferenceSegment"),
+            ),
             Sequence(
                 "WAREHOUSE",
                 Ref("ObjectReferenceSegment"),
@@ -9036,10 +11488,30 @@ class DescribeStatementSegment(BaseSegment):
                 "DATABASE",
                 Ref("DatabaseReferenceSegment"),
             ),
-            # https://docs.snowflake.com/en/sql-reference/sql/desc-integration.html
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-git-repository
             Sequence(
-                OneOf("API", "NOTIFICATION", "SECURITY", "STORAGE", optional=True),
+                "GIT",
+                "REPOSITORY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-integration.html
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-catalog-integration
+            Sequence(
+                OneOf(
+                    "API",
+                    "CATALOG",
+                    Sequence("EXTERNAL", "ACCESS"),
+                    "NOTIFICATION",
+                    "SECURITY",
+                    "STORAGE",
+                    optional=True,
+                ),
                 "INTEGRATION",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-secret
+            Sequence(
+                "SECRET",
                 Ref("ObjectReferenceSegment"),
             ),
             # https://docs.snowflake.com/en/sql-reference/sql/desc-session-policy.html
@@ -9062,6 +11534,14 @@ class DescribeStatementSegment(BaseSegment):
                     OneOf("COLUMNS", "STAGE"),
                     optional=True,
                 ),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-event-table
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-iceberg-table
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-dynamic-table
+            Sequence(
+                OneOf("DYNAMIC", "EVENT", "ICEBERG"),
+                "TABLE",
+                Ref("TableReferenceSegment"),
             ),
             # https://docs.snowflake.com/en/sql-reference/sql/desc-external-table.html
             Sequence(
@@ -9106,6 +11586,25 @@ class DescribeStatementSegment(BaseSegment):
             Sequence(
                 "ROW",
                 "ACCESS",
+                "POLICY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-aggregation-policy
+            Sequence(
+                "AGGREGATION",
+                "POLICY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-projection-policy
+            Sequence(
+                "PROJECTION",
+                "POLICY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-storage-lifecycle-policy
+            Sequence(
+                "STORAGE",
+                "LIFECYCLE",
                 "POLICY",
                 Ref("ObjectReferenceSegment"),
             ),
@@ -9186,6 +11685,32 @@ class DescribeStatementSegment(BaseSegment):
                 "PROJECT",
                 Ref("ObjectReferenceSegment"),
             ),
+            # https://docs.snowflake.com/en/sql-reference/sql/create-mcp-server
+            Sequence(
+                "MCP",
+                "SERVER",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-authentication-policy
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-join-policy
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-packages-policy
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-privacy-policy
+            Sequence(
+                OneOf("AUTHENTICATION", "JOIN", "PACKAGES", "PRIVACY"),
+                "POLICY",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-notebook
+            Sequence(
+                "NOTEBOOK",
+                Ref("ObjectReferenceSegment"),
+            ),
+            # https://docs.snowflake.com/en/sql-reference/sql/desc-semantic-view
+            Sequence(
+                "SEMANTIC",
+                "VIEW",
+                Ref("ObjectReferenceSegment"),
+            ),
         ),
     )
 
@@ -9230,8 +11755,10 @@ class TruncateStatementSegment(ansi.TruncateStatementSegment):
     match_grammar = Sequence(
         "TRUNCATE",
         Ref.keyword("TABLE", optional=True),
+        Indent,
         Ref("IfExistsGrammar", optional=True),
         Ref("TableReferenceSegment"),
+        Dedent,
     )
 
 
@@ -9259,15 +11786,22 @@ class UnsetStatementSegment(BaseSegment):
 class UndropStatementSegment(BaseSegment):
     """`UNDROP` statement.
 
+    AGENT: https://docs.snowflake.com/en/sql-reference/sql/undrop-agent
     DATABASE: https://docs.snowflake.com/en/sql-reference/sql/undrop-database.html
     SCHEMA: https://docs.snowflake.com/en/sql-reference/sql/undrop-schema.html
     TABLE: https://docs.snowflake.com/en/sql-reference/sql/undrop-table.html
+    DYNAMIC TABLE: https://docs.snowflake.com/en/sql-reference/sql/undrop-dynamic-table
+    ICEBERG TABLE: https://docs.snowflake.com/en/sql-reference/sql/undrop-iceberg-table
     """
 
     type = "undrop_statement"
     match_grammar = Sequence(
         "UNDROP",
         OneOf(
+            Sequence(
+                "AGENT",
+                Ref("ObjectReferenceSegment"),
+            ),
             Sequence(
                 "DATABASE",
                 Ref("DatabaseReferenceSegment"),
@@ -9277,6 +11811,7 @@ class UndropStatementSegment(BaseSegment):
                 Ref("SchemaReferenceSegment"),
             ),
             Sequence(
+                OneOf("DYNAMIC", "ICEBERG", optional=True),
                 "TABLE",
                 Ref("TableReferenceSegment"),
             ),
@@ -9409,6 +11944,11 @@ class CallStatementSegment(BaseSegment):
             Ref("FunctionNameSegment"),
             Ref("FunctionContentsSegment"),
         ),
+        Sequence(
+            "INTO",
+            Ref("BindVariableSegment"),
+            optional=True,
+        ),
     )
 
 
@@ -9464,6 +12004,31 @@ class LimitClauseSegment(ansi.LimitClauseSegment):
     )
 
 
+class FetchClauseSegment(ansi.FetchClauseSegment):
+    """A `FETCH` clause.
+
+    Snowflake supports `FETCH ... ONLY` but not `WITH TIES` (whose `TIES`
+    keyword this dialect doesn't register).
+
+    https://docs.snowflake.com/en/sql-reference/constructs/limit
+    """
+
+    match_grammar: Matchable = Sequence(
+        "FETCH",
+        OneOf(
+            "FIRST",
+            "NEXT",
+        ),
+        OneOf(
+            Ref("NumericLiteralSegment"),
+            Ref("ExpressionSegment", exclude=Ref.keyword("ROW")),
+            optional=True,
+        ),
+        OneOf("ROW", "ROWS"),
+        "ONLY",
+    )
+
+
 class OrderByClauseSegment(ansi.OrderByClauseSegment):
     """An `ORDER BY` clause.
 
@@ -9477,6 +12042,8 @@ class OrderByClauseSegment(ansi.OrderByClauseSegment):
         Delimited(
             Sequence(
                 OneOf(
+                    # Can `ORDER BY ALL` to sort by every column in the SELECT list
+                    "ALL",
                     Ref("BooleanLiteralGrammar"),
                     Ref("ColumnReferenceSegment"),
                     # Can `ORDER BY 1`
@@ -9564,7 +12131,7 @@ class DropFunctionStatementSegment(BaseSegment):
         "FUNCTION",
         Ref("IfExistsGrammar", optional=True),
         Ref("FunctionNameSegment"),
-        Ref("FunctionParameterListGrammar"),
+        Ref("FunctionSignatureParameterListSegment"),
     )
 
 
@@ -9596,17 +12163,34 @@ class DropObjectStatementSegment(BaseSegment):
         OneOf(
             Sequence(
                 OneOf(
+                    Sequence("AGGREGATION", "POLICY"),
+                    "ALERT",
+                    Sequence("COMPUTE", "POOL"),
                     "CONNECTION",
                     Sequence("CORTEX", "SEARCH", "SERVICE"),
                     Sequence("FILE", "FORMAT"),
+                    Sequence("GIT", "REPOSITORY"),
+                    Sequence("IMAGE", "REPOSITORY"),
+                    Sequence("MCP", "SERVER"),
                     Sequence(
                         OneOf(
-                            "API", "NOTIFICATION", "SECURITY", "STORAGE", optional=True
+                            "API",
+                            "CATALOG",
+                            Sequence("EXTERNAL", "ACCESS"),
+                            "NOTIFICATION",
+                            "SECURITY",
+                            "STORAGE",
+                            optional=True,
                         ),
                         "INTEGRATION",
                     ),
+                    Sequence("NETWORK", "RULE"),
+                    "NOTEBOOK",
                     "PIPE",
+                    Sequence("PROJECTION", "POLICY"),
                     Sequence("ROW", "ACCESS", "POLICY"),
+                    "SECRET",
+                    Sequence("STORAGE", "LIFECYCLE", "POLICY"),
                     "STAGE",
                     "STREAM",
                     "STREAMLIT",
@@ -9829,11 +12413,29 @@ class ObjectTypeSchemaSegment(BaseSegment):
     )
 
 
+class VectorTypeSegment(BaseSegment):
+    """VECTOR datatype.
+
+    https://docs.snowflake.com/en/sql-reference/data-types-vector
+    """
+
+    type = "vector_type"
+    match_grammar = Sequence(
+        "VECTOR",
+        Bracketed(
+            Ref("DatatypeSegment"),
+            Ref("CommaSegment"),
+            Ref("NumericLiteralSegment"),
+        ),
+    )
+
+
 class DatatypeSegment(ansi.DatatypeSegment):
     """A Snowflake data type segment."""
 
     match_grammar = OneOf(
         Ref("ObjectTypeSegment"),
+        Ref("VectorTypeSegment"),
         ansi.DatatypeSegment.match_grammar,
     )
 
@@ -10064,8 +12666,31 @@ class AlterMaskingPolicySegment(BaseSegment):
     )
 
 
+def _scripting_loop_body(terminator) -> tuple:
+    """The statement list shared by the Snowflake Scripting loop segments.
+
+    The loop segments differ only in their opening and closing keywords, so
+    they share the body: one or more delimited statements, terminated by the
+    closing keywords of the given loop type.
+    """
+    return (
+        AnyNumberOf(
+            Sequence(
+                Ref("DelimiterGrammar"),
+                Ref("StatementSegment"),
+            ),
+            terminators=[terminator],
+        ),
+        # There must be a trailing semicolon
+        Ref("DelimiterGrammar"),
+        Dedent,
+    )
+
+
 class ForInLoopSegment(BaseSegment):
     """FOR...IN...DO...END FOR statement.
+
+    Covers both the cursor/RESULTSET loop and the counter loop.
 
     https://docs.snowflake.com/en/developer-guide/snowflake-scripting/loops#for-loop
     """
@@ -10078,23 +12703,185 @@ class ForInLoopSegment(BaseSegment):
                 "FOR",
                 Ref("LocalVariableNameSegment"),
                 "IN",
-                Ref("LocalVariableNameSegment"),
-                "DO",
-                Indent,
+                OneOf(
+                    # Counter loop: FOR <var> IN [REVERSE] <start> TO <end>
+                    Sequence(
+                        Ref.keyword("REVERSE", optional=True),
+                        Ref("ExpressionSegment"),
+                        "TO",
+                        Ref("ExpressionSegment"),
+                    ),
+                    # Cursor or RESULTSET loop
+                    Ref("LocalVariableNameSegment"),
+                ),
+                OneOf("DO", "LOOP"),
             ),
-            Delimited(
-                Ref("StatementSegment"),
-                delimiter=Ref("DelimiterGrammar"),
-            ),
-            parse_mode=ParseMode.GREEDY_ONCE_STARTED,
-            reset_terminators=True,
-            terminators=[Sequence(Ref("DelimiterGrammar"), "END", "FOR")],
+            Indent,
+            Ref("StatementSegment"),
         ),
-        # There must be a trailing semicolon
-        Ref("DelimiterGrammar"),
+        *_scripting_loop_body(
+            Sequence(Ref("DelimiterGrammar"), "END", OneOf("FOR", "LOOP"))
+        ),
+        "END",
+        OneOf("FOR", "LOOP"),
+        Ref("ScriptingLoopLabelGrammar", optional=True),
+        reset_terminators=True,
+    )
+
+
+class ScriptingWhileLoopSegment(BaseSegment):
+    """WHILE...DO...END WHILE statement.
+
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/while
+    """
+
+    type = "while_loop_statement"
+
+    match_grammar = Sequence(
+        Sequence(
+            Sequence(
+                "WHILE",
+                # The documented syntax requires the parenthesised condition.
+                Bracketed(Ref("ExpressionSegment")),
+                OneOf("DO", "LOOP"),
+            ),
+            Indent,
+            Ref("StatementSegment"),
+        ),
+        *_scripting_loop_body(
+            Sequence(Ref("DelimiterGrammar"), "END", OneOf("WHILE", "LOOP"))
+        ),
+        "END",
+        OneOf("WHILE", "LOOP"),
+        Ref("ScriptingLoopLabelGrammar", optional=True),
+        reset_terminators=True,
+    )
+
+
+class ScriptingLoopSegment(BaseSegment):
+    """LOOP...END LOOP statement.
+
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/loop
+    """
+
+    type = "loop_statement"
+
+    match_grammar = Sequence(
+        Sequence(
+            "LOOP",
+            Indent,
+            Ref("StatementSegment"),
+        ),
+        *_scripting_loop_body(Sequence(Ref("DelimiterGrammar"), "END", "LOOP")),
+        "END",
+        "LOOP",
+        Ref("ScriptingLoopLabelGrammar", optional=True),
+        reset_terminators=True,
+    )
+
+
+class ScriptingRepeatLoopSegment(BaseSegment):
+    """REPEAT...UNTIL...END REPEAT statement.
+
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/repeat
+    """
+
+    type = "repeat_loop_statement"
+
+    match_grammar = Sequence(
+        Sequence(
+            "REPEAT",
+            Indent,
+            Ref("StatementSegment"),
+        ),
+        *_scripting_loop_body(Sequence(Ref("DelimiterGrammar"), "UNTIL")),
+        "UNTIL",
+        # The documented syntax requires the parenthesised condition.
+        Bracketed(Ref("ExpressionSegment")),
+        "END",
+        "REPEAT",
+        Ref("ScriptingLoopLabelGrammar", optional=True),
+        reset_terminators=True,
+    )
+
+
+class ScriptingBreakStatementSegment(BaseSegment):
+    """BREAK / CONTINUE statement for SQL scripting.
+
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/break
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/continue
+    """
+
+    type = "scripting_break_statement"
+
+    match_grammar = Sequence(
+        OneOf("BREAK", "CONTINUE", "ITERATE"),
+        Ref("ScriptingLoopLabelGrammar", optional=True),
+    )
+
+
+class ScriptingCaseStatementSegment(BaseSegment):
+    """A `CASE` statement for SQL scripting.
+
+    Unlike the CASE expression, the branches of a CASE statement hold
+    statements rather than expressions.
+
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/case
+    """
+
+    type = "scripting_case_statement"
+
+    match_grammar = Sequence(
+        "CASE",
+        OptionallyBracketed(Ref("ExpressionSegment"), optional=True),
+        Indent,
+        AnyNumberOf(
+            Sequence(
+                "WHEN",
+                Ref("ExpressionSegment"),
+                "THEN",
+                Indent,
+                Ref("StatementSegment"),
+                AnyNumberOf(
+                    Sequence(
+                        Ref("DelimiterGrammar"),
+                        Ref("StatementSegment"),
+                    ),
+                    terminators=[
+                        Sequence(
+                            Ref("DelimiterGrammar"),
+                            OneOf("WHEN", "ELSE", "END"),
+                        ),
+                    ],
+                ),
+                Ref("DelimiterGrammar"),
+                Dedent,
+            ),
+            min_times=1,
+            reset_terminators=True,
+            terminators=[OneOf("ELSE", "END")],
+        ),
+        Sequence(
+            "ELSE",
+            Indent,
+            Ref("StatementSegment"),
+            AnyNumberOf(
+                Sequence(
+                    Ref("DelimiterGrammar"),
+                    Ref("StatementSegment"),
+                ),
+                terminators=[
+                    Sequence(Ref("DelimiterGrammar"), "END"),
+                ],
+            ),
+            Ref("DelimiterGrammar"),
+            Dedent,
+            optional=True,
+        ),
         Dedent,
         "END",
-        "FOR",
+        Ref.keyword("CASE", optional=True),
+        reset_terminators=True,
     )
 
 
@@ -10103,9 +12890,14 @@ class BindVariableSegment(BaseSegment):
 
     type = "bind_variable"
 
+    # allow_gaps=False so the colon and the variable name must be adjacent.
+    # Otherwise, when this is reachable in general expressions, input like
+    # `SET a = : WHERE id = 1` would parse `: WHERE` as a bind variable and
+    # corrupt the statement structure instead of failing cleanly.
     match_grammar = Sequence(
         Ref("ColonPrefixSegment"),
         Ref("LocalVariableNameSegment"),
+        allow_gaps=False,
     )
 
 
@@ -10124,18 +12916,6 @@ class ScriptingDeclareStatementSegment(BaseSegment):
             # Avoid BEGIN as a variable from the subsequent scripting block
             Ref("LocalVariableNameSegment", exclude=Ref.keyword("BEGIN")),
             OneOf(
-                # Variable assignment
-                OneOf(
-                    Sequence(
-                        Ref("DatatypeSegment"),
-                        OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
-                        Ref("ExpressionSegment"),
-                    ),
-                    Sequence(
-                        OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
-                        Ref("ExpressionSegment"),
-                    ),
-                ),
                 # Cursor assignment
                 Sequence(
                     "CURSOR",
@@ -10164,6 +12944,24 @@ class ScriptingDeclareStatementSegment(BaseSegment):
                         )
                     ),
                 ),
+                # Typed variable declaration. The keyword-led branches above
+                # must stay ahead of this one: CURSOR, RESULTSET and EXCEPTION
+                # would otherwise match as a datatype and swallow the rest of
+                # the declaration. The initializer is optional, so a typed
+                # variable may be declared without a DEFAULT or assignment.
+                Sequence(
+                    Ref("DatatypeSegment"),
+                    Sequence(
+                        OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
+                        Ref("ExpressionSegment"),
+                        optional=True,
+                    ),
+                ),
+                # Untyped variable assignment
+                Sequence(
+                    OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
+                    Ref("ExpressionSegment"),
+                ),
             ),
         ),
         AnyNumberOf(
@@ -10172,18 +12970,6 @@ class ScriptingDeclareStatementSegment(BaseSegment):
                 # Avoid BEGIN as a variable from the subsequent scripting block
                 Ref("LocalVariableNameSegment", exclude=Ref.keyword("BEGIN")),
                 OneOf(
-                    # Variable assignment
-                    OneOf(
-                        Sequence(
-                            Ref("DatatypeSegment"),
-                            OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
-                            Ref("ExpressionSegment"),
-                        ),
-                        Sequence(
-                            OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
-                            Ref("ExpressionSegment"),
-                        ),
-                    ),
                     # Cursor assignment
                     Sequence(
                         "CURSOR",
@@ -10214,11 +13000,44 @@ class ScriptingDeclareStatementSegment(BaseSegment):
                             )
                         ),
                     ),
+                    # Typed variable declaration. As in the first declaration
+                    # above, the keyword-led branches must stay ahead of the
+                    # datatype branch, and the initializer is optional.
+                    Sequence(
+                        Ref("DatatypeSegment"),
+                        Sequence(
+                            OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
+                            Ref("ExpressionSegment"),
+                            optional=True,
+                        ),
+                    ),
+                    # Untyped variable assignment
+                    Sequence(
+                        OneOf("DEFAULT", Ref("WalrusOperatorSegment")),
+                        Ref("ExpressionSegment"),
+                    ),
                 ),
             ),
         ),
         Dedent,
         Ref("ScriptingBlockStatementSegment", optional=True),
+    )
+
+
+def _scripting_if_branch_body(terminators) -> AnyNumberOf:
+    """One or more delimited statements for an IF/ELSEIF/ELSE branch.
+
+    reset_terminators on each StatementSegment prevents the branch-level
+    terminators (ELSEIF, ELSE, END IF) from leaking into nested expressions
+    such as CASE … ELSE … END.
+    """
+    return AnyNumberOf(
+        Sequence(
+            Ref("StatementSegment", reset_terminators=True),
+            Ref("DelimiterGrammar"),
+        ),
+        min_times=1,
+        terminators=terminators,
     )
 
 
@@ -10235,19 +13054,9 @@ class ScriptingIfStatementSegment(BaseSegment):
             Bracketed(Ref("ExpressionSegment")),
             "THEN",
             Indent,
-            Ref("StatementSegment"),
-            AnyNumberOf(
-                Sequence(
-                    Ref("DelimiterGrammar"),
-                    Ref("StatementSegment"),
-                ),
-                terminators=[
-                    "ELSEIF",
-                    "ELSE",
-                    Sequence("END", "IF"),
-                ],
+            _scripting_if_branch_body(
+                ["ELSEIF", "ELSE", Sequence("END", "IF")],
             ),
-            Ref("DelimiterGrammar"),
             Dedent,
         ),
         AnyNumberOf(
@@ -10256,19 +13065,9 @@ class ScriptingIfStatementSegment(BaseSegment):
                 Bracketed(Ref("ExpressionSegment")),
                 "THEN",
                 Indent,
-                Ref("StatementSegment"),
-                AnyNumberOf(
-                    Sequence(
-                        Ref("DelimiterGrammar"),
-                        Ref("StatementSegment"),
-                    ),
-                    terminators=[
-                        "ELSEIF",
-                        "ELSE",
-                        Sequence("END", "IF"),
-                    ],
+                _scripting_if_branch_body(
+                    ["ELSEIF", "ELSE", Sequence("END", "IF")],
                 ),
-                Ref("DelimiterGrammar"),
                 Dedent,
             ),
             terminators=[
@@ -10280,17 +13079,9 @@ class ScriptingIfStatementSegment(BaseSegment):
             Sequence(
                 "ELSE",
                 Indent,
-                Ref("StatementSegment"),
-                AnyNumberOf(
-                    Sequence(
-                        Ref("DelimiterGrammar"),
-                        Ref("StatementSegment"),
-                    ),
-                    terminators=[
-                        Sequence("END", "IF"),
-                    ],
+                _scripting_if_branch_body(
+                    [Sequence("END", "IF")],
                 ),
-                Ref("DelimiterGrammar"),
                 Dedent,
             ),
             optional=True,
@@ -10307,7 +13098,12 @@ class ScriptingRaiseStatementSegment(BaseSegment):
     """
 
     type = "scripting_raise_statement"
-    match_grammar = Ref.keyword("RAISE")
+    match_grammar = Sequence(
+        "RAISE",
+        # The exception name is omitted only when re-raising the exception
+        # currently being handled from inside an exception handler.
+        Ref("NakedIdentifierSegment", optional=True),
+    )
 
 
 class LambdaExpressionSegment(BaseSegment):
@@ -10479,6 +13275,425 @@ class DropPasswordPolicyStatementSegment(BaseSegment):
     )
 
 
+class SecretOptionsSegment(BaseSegment):
+    """Secret Options.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-secret
+    """
+
+    type = "secret_options"
+
+    # Values may also be supplied via Snowflake Scripting bind variables,
+    # e.g. SECRET_STRING = :my_variable
+    # https://docs.snowflake.com/en/developer-guide/snowflake-scripting/variables#using-a-variable-in-a-sql-statement-binding
+    _string_or_bind_variable = OneOf(
+        Ref("QuotedLiteralSegment"), Ref("BindVariableSegment")
+    )
+
+    match_grammar = AnySetOf(
+        Sequence(
+            "API_AUTHENTICATION",
+            Ref("EqualsSegment"),
+            OneOf(Ref("ObjectReferenceSegment"), Ref("QuotedLiteralSegment")),
+        ),
+        Sequence(
+            "OAUTH_SCOPES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+        ),
+        Sequence("OAUTH_REFRESH_TOKEN", Ref("EqualsSegment"), _string_or_bind_variable),
+        Sequence(
+            "OAUTH_REFRESH_TOKEN_EXPIRY_TIME",
+            Ref("EqualsSegment"),
+            _string_or_bind_variable,
+        ),
+        Sequence("ENABLED", Ref("EqualsSegment"), Ref("BooleanLiteralGrammar")),
+        Sequence("USERNAME", Ref("EqualsSegment"), _string_or_bind_variable),
+        Sequence("PASSWORD", Ref("EqualsSegment"), _string_or_bind_variable),
+        Sequence("SECRET_STRING", Ref("EqualsSegment"), _string_or_bind_variable),
+        Sequence("ALGORITHM", Ref("EqualsSegment"), "GENERIC"),
+        Ref("CommentEqualsClauseSegment"),
+    )
+
+
+class CreateSecretStatementSegment(BaseSegment):
+    """Create Secret Statement.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-secret
+    """
+
+    type = "create_secret_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "SECRET",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "TYPE",
+        Ref("EqualsSegment"),
+        OneOf(
+            "OAUTH2",
+            "CLOUD_PROVIDER_TOKEN",
+            "PASSWORD",
+            "GENERIC_STRING",
+            "SYMMETRIC_KEY",
+        ),
+        Ref("SecretOptionsSegment", optional=True),
+    )
+
+
+class AlterSecretStatementSegment(BaseSegment):
+    """Alter Secret Statement.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/alter-secret
+    """
+
+    type = "alter_secret_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "SECRET",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "SET",
+        Ref("SecretOptionsSegment"),
+    )
+
+
+class AlterNetworkRuleStatementSegment(BaseSegment):
+    """Alter Network Rule Statement.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/alter-network-rule
+    """
+
+    type = "alter_network_rule_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "NETWORK",
+        "RULE",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence(
+                "SET",
+                AnySetOf(
+                    Sequence(
+                        "VALUE_LIST",
+                        Ref("EqualsSegment"),
+                        Bracketed(
+                            Delimited(Ref("QuotedLiteralSegment"), optional=True)
+                        ),
+                    ),
+                    Ref("CommentEqualsClauseSegment"),
+                ),
+            ),
+            Sequence("UNSET", Delimited(OneOf("VALUE_LIST", "COMMENT"))),
+        ),
+    )
+
+
+class ExternalAccessIntegrationOptionsSegment(BaseSegment):
+    """Options shared by `CREATE` and `ALTER EXTERNAL ACCESS INTEGRATION`."""
+
+    type = "external_access_integration_options"
+
+    match_grammar = AnySetOf(
+        Sequence(
+            "ALLOWED_NETWORK_RULES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("ObjectReferenceSegment"))),
+        ),
+        Sequence(
+            "ALLOWED_API_AUTHENTICATION_INTEGRATIONS",
+            Ref("EqualsSegment"),
+            OneOf(Bracketed(Delimited(Ref("ObjectReferenceSegment"))), "NONE"),
+        ),
+        Sequence(
+            "ALLOWED_AUTHENTICATION_SECRETS",
+            Ref("EqualsSegment"),
+            OneOf(Bracketed(Delimited(Ref("ObjectReferenceSegment"))), "ALL", "NONE"),
+        ),
+        Sequence("ENABLED", Ref("EqualsSegment"), Ref("BooleanLiteralGrammar")),
+        Ref("CommentEqualsClauseSegment"),
+        min_times=1,
+    )
+
+
+class CreateExternalAccessIntegrationStatementSegment(BaseSegment):
+    """A `CREATE EXTERNAL ACCESS INTEGRATION` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-external-access-integration
+    """
+
+    type = "create_external_access_integration_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "EXTERNAL",
+        "ACCESS",
+        "INTEGRATION",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        Ref("ExternalAccessIntegrationOptionsSegment"),
+    )
+
+
+class AlterExternalAccessIntegrationStatementSegment(BaseSegment):
+    """An `ALTER EXTERNAL ACCESS INTEGRATION` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-external-access-integration
+    """
+
+    type = "alter_external_access_integration_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "EXTERNAL",
+        "ACCESS",
+        "INTEGRATION",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence(
+                "SET",
+                AnyNumberOf(
+                    Ref("ExternalAccessIntegrationOptionsSegment"),
+                    Ref("TagEqualsSegment"),
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(
+                    OneOf(
+                        "ALLOWED_NETWORK_RULES",
+                        "ALLOWED_API_AUTHENTICATION_INTEGRATIONS",
+                        "ALLOWED_AUTHENTICATION_SECRETS",
+                        "COMMENT",
+                        Sequence("TAG", Ref("TagReferenceSegment")),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+class ComputePoolOptionsSegment(BaseSegment):
+    """Options shared by `CREATE COMPUTE POOL` and `ALTER COMPUTE POOL ... SET`."""
+
+    type = "compute_pool_options"
+
+    match_grammar = AnySetOf(
+        Sequence("MIN_NODES", Ref("EqualsSegment"), Ref("NumericLiteralSegment")),
+        Sequence("MAX_NODES", Ref("EqualsSegment"), Ref("NumericLiteralSegment")),
+        Sequence(
+            "INSTANCE_FAMILY", Ref("EqualsSegment"), Ref("SingleIdentifierGrammar")
+        ),
+        Sequence("AUTO_RESUME", Ref("EqualsSegment"), Ref("BooleanLiteralGrammar")),
+        Sequence(
+            "AUTO_SUSPEND_SECS", Ref("EqualsSegment"), Ref("NumericLiteralSegment")
+        ),
+        Sequence("PLACEMENT_GROUP", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")),
+        Sequence(
+            "BACKUP_INSTANCE_FAMILIES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+        ),
+        Ref("CommentEqualsClauseSegment"),
+        min_times=1,
+    )
+
+
+class CreateComputePoolStatementSegment(BaseSegment):
+    """A `CREATE COMPUTE POOL` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-compute-pool
+    """
+
+    type = "create_compute_pool_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        "COMPUTE",
+        "POOL",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        Sequence("FOR", "APPLICATION", Ref("ObjectReferenceSegment"), optional=True),
+        AnyNumberOf(
+            Ref("ComputePoolOptionsSegment"),
+            Sequence(
+                "INITIALLY_SUSPENDED",
+                Ref("EqualsSegment"),
+                Ref("BooleanLiteralGrammar"),
+            ),
+            Ref("TagBracketedEqualsSegment"),
+            min_times=1,
+        ),
+    )
+
+
+class AlterComputePoolStatementSegment(BaseSegment):
+    """An `ALTER COMPUTE POOL` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-compute-pool
+    """
+
+    type = "alter_compute_pool_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "COMPUTE",
+        "POOL",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            "SUSPEND",
+            "RESUME",
+            Sequence(
+                "STOP",
+                "ALL",
+                Sequence(
+                    "OF",
+                    "TYPE",
+                    Delimited(Ref("SingleIdentifierGrammar")),
+                    optional=True,
+                ),
+            ),
+            Sequence(
+                "SET",
+                AnyNumberOf(
+                    Ref("ComputePoolOptionsSegment"),
+                    Ref("TagEqualsSegment"),
+                    min_times=1,
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                Delimited(
+                    OneOf(
+                        "AUTO_SUSPEND_SECS",
+                        "AUTO_RESUME",
+                        "PLACEMENT_GROUP",
+                        "BACKUP_INSTANCE_FAMILIES",
+                        "COMMENT",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+class SessionPolicyOptionsSegment(BaseSegment):
+    """Session Policy Options.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-session-policy
+    """
+
+    type = "session_policy_options"
+
+    match_grammar = AnySetOf(
+        Sequence(
+            "SESSION_IDLE_TIMEOUT_MINS",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+        ),
+        Sequence(
+            "SESSION_UI_IDLE_TIMEOUT_MINS",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+        ),
+        Sequence(
+            "SESSION_MAX_LIFESPAN_MINS",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+        ),
+        Sequence(
+            "SESSION_UI_MAX_LIFESPAN_MINS",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+        ),
+        # Both role lists accept `('ALL')`, a list of role names, or an
+        # empty list `()`.
+        Sequence(
+            "ALLOWED_SECONDARY_ROLES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
+        ),
+        Sequence(
+            "BLOCKED_SECONDARY_ROLES",
+            Ref("EqualsSegment"),
+            Bracketed(Delimited(Ref("QuotedLiteralSegment"), optional=True)),
+        ),
+        Ref("CommentEqualsClauseSegment"),
+    )
+
+
+class CreateSessionPolicyStatementSegment(BaseSegment):
+    """Create Session Policy Statement.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-session-policy
+    """
+
+    type = "create_session_policy_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "SESSION",
+        "POLICY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        Ref("SessionPolicyOptionsSegment", optional=True),
+    )
+
+
+class AlterSessionPolicyStatementSegment(BaseSegment):
+    """Alter Session Policy Statement.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/alter-session-policy
+    """
+
+    type = "alter_session_policy_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "SESSION",
+        "POLICY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence(
+                "RENAME",
+                "TO",
+                Ref("ObjectReferenceSegment"),
+            ),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence(
+                "SET",
+                Ref("SessionPolicyOptionsSegment"),
+            ),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence(
+                "UNSET",
+                Delimited(
+                    OneOf(
+                        "SESSION_IDLE_TIMEOUT_MINS",
+                        "SESSION_UI_IDLE_TIMEOUT_MINS",
+                        "SESSION_MAX_LIFESPAN_MINS",
+                        "SESSION_UI_MAX_LIFESPAN_MINS",
+                        "ALLOWED_SECONDARY_ROLES",
+                        "BLOCKED_SECONDARY_ROLES",
+                        "COMMENT",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
 class CreateRowAccessPolicyStatementSegment(BaseSegment):
     """Create Row Access Policy.
 
@@ -10489,12 +13704,12 @@ class CreateRowAccessPolicyStatementSegment(BaseSegment):
 
     match_grammar = Sequence(
         "CREATE",
-        Ref("OrReplaceGrammar", optional=True),
+        Ref("AlterOrReplaceGrammar", optional=True),
         "ROW",
         "ACCESS",
         "POLICY",
         Ref("IfNotExistsGrammar", optional=True),
-        OneOf(Ref("NakedIdentifierSegment"), Ref("QuotedIdentifierSegment")),
+        Ref("ObjectReferenceSegment"),
         "AS",
         Ref("FunctionParameterListGrammar"),
         "RETURNS",
@@ -10537,6 +13752,215 @@ class AlterRowAccessPolicyStatmentSegment(BaseSegment):
                 "SET", "COMMENT", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")
             ),
             Sequence("UNSET", "COMMENT"),
+        ),
+    )
+
+
+class CreateAggregationPolicyStatementSegment(BaseSegment):
+    """Create Aggregation Policy.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-aggregation-policy
+    """
+
+    type = "create_aggregation_policy_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "AGGREGATION",
+        "POLICY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "AS",
+        Ref("FunctionParameterListGrammar"),
+        "RETURNS",
+        "AGGREGATION_CONSTRAINT",
+        Ref("FunctionAssignerSegment"),
+        Ref("ExpressionSegment"),
+        Ref("CommentEqualsClauseSegment", optional=True),
+    )
+
+
+class AlterAggregationPolicyStatementSegment(BaseSegment):
+    """Alter Aggregation Policy.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/alter-aggregation-policy
+    """
+
+    type = "alter_aggregation_policy_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "AGGREGATION",
+        "POLICY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "SET",
+                "BODY",
+                Ref("FunctionAssignerSegment"),
+                Ref("ExpressionSegment"),
+            ),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence(
+                "SET", "COMMENT", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")
+            ),
+            Sequence("UNSET", "COMMENT"),
+        ),
+    )
+
+
+class CreateProjectionPolicyStatementSegment(BaseSegment):
+    """Create Projection Policy.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/create-projection-policy
+    """
+
+    type = "create_projection_policy_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "PROJECTION",
+        "POLICY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "AS",
+        Ref("FunctionParameterListGrammar"),
+        "RETURNS",
+        "PROJECTION_CONSTRAINT",
+        Ref("FunctionAssignerSegment"),
+        Ref("ExpressionSegment"),
+        Ref("CommentEqualsClauseSegment", optional=True),
+    )
+
+
+class AlterProjectionPolicyStatementSegment(BaseSegment):
+    """Alter Projection Policy.
+
+    As per https://docs.snowflake.com/en/sql-reference/sql/alter-projection-policy
+    """
+
+    type = "alter_projection_policy_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "PROJECTION",
+        "POLICY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "SET",
+                "BODY",
+                Ref("FunctionAssignerSegment"),
+                Ref("ExpressionSegment"),
+            ),
+            Sequence("SET", Ref("TagEqualsSegment")),
+            Sequence("UNSET", "TAG", Delimited(Ref("TagReferenceSegment"))),
+            Sequence(
+                "SET", "COMMENT", Ref("EqualsSegment"), Ref("QuotedLiteralSegment")
+            ),
+            Sequence("UNSET", "COMMENT"),
+        ),
+    )
+
+
+class CreateStorageLifecyclePolicyStatementSegment(BaseSegment):
+    """A `CREATE STORAGE LIFECYCLE POLICY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/create-storage-lifecycle-policy
+    """
+
+    type = "create_storage_lifecycle_policy_statement"
+
+    match_grammar = Sequence(
+        "CREATE",
+        Ref("OrReplaceGrammar", optional=True),
+        "STORAGE",
+        "LIFECYCLE",
+        "POLICY",
+        Ref("IfNotExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        "AS",
+        Ref("FunctionParameterListGrammar"),
+        "RETURNS",
+        "BOOLEAN",
+        Ref("FunctionAssignerSegment"),
+        Ref("ExpressionSegment"),
+        Sequence(
+            "ARCHIVE_TIER",
+            Ref("EqualsSegment"),
+            OneOf("COOL", "COLD"),
+            optional=True,
+        ),
+        Sequence(
+            "ARCHIVE_FOR_DAYS",
+            Ref("EqualsSegment"),
+            Ref("NumericLiteralSegment"),
+            optional=True,
+        ),
+        Ref("CommentEqualsClauseSegment", optional=True),
+        Ref("TagBracketedEqualsSegment", optional=True),
+    )
+
+
+class AlterStorageLifecyclePolicyStatementSegment(BaseSegment):
+    """An `ALTER STORAGE LIFECYCLE POLICY` statement.
+
+    https://docs.snowflake.com/en/sql-reference/sql/alter-storage-lifecycle-policy
+    """
+
+    type = "alter_storage_lifecycle_policy_statement"
+
+    match_grammar = Sequence(
+        "ALTER",
+        "STORAGE",
+        "LIFECYCLE",
+        "POLICY",
+        Ref("IfExistsGrammar", optional=True),
+        Ref("ObjectReferenceSegment"),
+        OneOf(
+            Sequence("RENAME", "TO", Ref("ObjectReferenceSegment")),
+            Sequence(
+                "SET",
+                OneOf(
+                    Sequence(
+                        "BODY",
+                        Ref("FunctionAssignerSegment"),
+                        Ref("ExpressionSegment"),
+                    ),
+                    Sequence(
+                        "ARCHIVE_TIER",
+                        Ref("EqualsSegment"),
+                        OneOf("COOL", "COLD"),
+                    ),
+                    Sequence(
+                        "ARCHIVE_FOR_DAYS",
+                        Ref("EqualsSegment"),
+                        Ref("NumericLiteralSegment"),
+                    ),
+                    Sequence(
+                        "COMMENT",
+                        Ref("EqualsSegment"),
+                        Ref("QuotedLiteralSegment"),
+                    ),
+                    Ref("TagEqualsSegment"),
+                ),
+            ),
+            Sequence(
+                "UNSET",
+                OneOf(
+                    Delimited(
+                        OneOf("ARCHIVE_FOR_DAYS", "COMMENT"),
+                    ),
+                    Sequence("TAG", Delimited(Ref("TagReferenceSegment"))),
+                ),
+            ),
         ),
     )
 
@@ -10593,83 +14017,63 @@ class AlterTagStatementSegment(BaseSegment):
 
 
 class ExceptionBlockStatementSegment(BaseSegment):
-    """A snowflake `BEGIN ... END` statement for SQL scripting.
+    """A snowflake `EXCEPTION` handler section for SQL scripting.
 
-    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/begin
+    https://docs.snowflake.com/en/sql-reference/snowflake-scripting/exception
     """
 
     type = "exception_block_statement"
 
-    match_grammar = Sequence(
-        Sequence(
-            "EXCEPTION",
-            Indent,
-            OneOf(
-                Sequence(
-                    "WHEN",
-                    Ref("ObjectReferenceSegment"),
-                    AnyNumberOf(
-                        Sequence(
-                            "OR",
-                            Ref("ObjectReferenceSegment"),
-                        ),
+    # A single `WHEN ... THEN` handler and the statements it runs. The handler
+    # body is a level of its own, below the `WHEN` that introduces it.
+    _when_handler = Sequence(
+        OneOf(
+            Sequence(
+                "WHEN",
+                Ref("ObjectReferenceSegment"),
+                AnyNumberOf(
+                    Sequence(
+                        "OR",
+                        Ref("ObjectReferenceSegment"),
                     ),
-                    "THEN",
                 ),
-                Sequence(
-                    "WHEN",
-                    "OTHER",
-                    "THEN",
-                ),
+                "THEN",
             ),
-            Ref("StatementSegment"),
-            AnyNumberOf(
-                Sequence(
-                    Ref("DelimiterGrammar"),
-                    # Exclude ExceptionBlockStatementSegment to prevent greedy
-                    # consumption of the next EXCEPTION block as a statement body.
-                    Ref(
-                        "StatementSegment",
-                        exclude=Ref("ExceptionBlockStatementSegment"),
-                    ),
-                ),
+            Sequence(
+                "WHEN",
+                "OTHER",
+                "THEN",
             ),
         ),
+        Indent,
+        Ref("StatementSegment"),
         AnyNumberOf(
             Sequence(
                 Ref("DelimiterGrammar"),
-                OneOf(
-                    Sequence(
-                        "WHEN",
-                        Ref("ObjectReferenceSegment"),
-                        AnyNumberOf(
-                            Sequence(
-                                "OR",
-                                Ref("ObjectReferenceSegment"),
-                            ),
-                        ),
-                        "THEN",
-                    ),
-                    Sequence(
-                        "WHEN",
-                        "OTHER",
-                        "THEN",
-                    ),
-                ),
-                Ref("StatementSegment"),
-                AnyNumberOf(
-                    Sequence(
-                        Ref("DelimiterGrammar"),
-                        # Exclude ExceptionBlockStatementSegment to prevent greedy
-                        # consumption of the next EXCEPTION block as a statement body.
-                        Ref(
-                            "StatementSegment",
-                            exclude=Ref("ExceptionBlockStatementSegment"),
-                        ),
-                    ),
+                # Exclude ExceptionBlockStatementSegment to prevent greedy
+                # consumption of the next EXCEPTION block as a statement body.
+                Ref(
+                    "StatementSegment",
+                    exclude=Ref("ExceptionBlockStatementSegment"),
                 ),
             ),
         ),
+        Dedent,
+    )
+
+    match_grammar = Sequence(
+        "EXCEPTION",
+        Indent,
+        # As in the oracle dialect, `AnyNumberOf(min_times=1)` isn't greedy
+        # enough to pick up every handler, so match one and then any more.
+        _when_handler,
+        AnyNumberOf(
+            Sequence(
+                Ref("DelimiterGrammar"),
+                _when_handler,
+            ),
+        ),
+        Dedent,
     )
 
 
@@ -10721,57 +14125,50 @@ class CreateAuthenticationPolicySegment(BaseSegment):
             Sequence("DEFINE", "AUTHENTICATION", "POLICY"),
         ),
         Ref("TableReferenceSegment"),
-        Sequence(
-            "AUTHENTICATION_METHODS",
-            Ref("EqualsSegment"),
-            Bracketed(
-                Delimited(
-                    Ref("QuotedLiteralSegment"),
+        AnySetOf(
+            Sequence(
+                "AUTHENTICATION_METHODS",
+                Ref("EqualsSegment"),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+            ),
+            Sequence(
+                "MFA_AUTHENTICATION_METHODS",
+                Ref("EqualsSegment"),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+            ),
+            Sequence(
+                "MFA_ENROLLMENT",
+                Ref("EqualsSegment"),
+                OneOf("REQUIRED", "OPTIONAL", Ref("QuotedLiteralSegment")),
+            ),
+            Sequence(
+                "MFA_POLICY",
+                Ref("EqualsSegment"),
+                Bracketed(
+                    AnySetOf(
+                        Sequence(
+                            "ALLOWED_METHODS",
+                            Ref("EqualsSegment"),
+                            Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
+                        ),
+                        Sequence(
+                            "ENFORCE_MFA_ON_EXTERNAL_AUTHENTICATION",
+                            Ref("EqualsSegment"),
+                            Ref("QuotedLiteralSegment"),
+                        ),
+                    ),
                 ),
             ),
-            optional=True,
-        ),
-        Sequence(
-            "MFA_AUTHENTICATION_METHODS",
-            Ref("EqualsSegment"),
-            Bracketed(
-                Delimited(
-                    Ref("QuotedLiteralSegment"),
-                ),
+            Sequence(
+                "CLIENT_TYPES",
+                Ref("EqualsSegment"),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
             ),
-            optional=True,
-        ),
-        Sequence(
-            "MFA_ENROLLMENT",
-            Ref("EqualsSegment"),
-            OneOf(
-                "REQUIRED",
-                "OPTIONAL",
+            Sequence(
+                "SECURITY_INTEGRATIONS",
+                Ref("EqualsSegment"),
+                Bracketed(Delimited(Ref("QuotedLiteralSegment"))),
             ),
-            optional=True,
-        ),
-        Sequence(
-            "CLIENT_TYPES",
-            Ref("EqualsSegment"),
-            Bracketed(
-                Delimited(
-                    Ref("QuotedLiteralSegment"),
-                ),
-            ),
-            optional=True,
-        ),
-        Sequence(
-            "SECURITY_INTEGRATIONS",
-            Ref("EqualsSegment"),
-            Bracketed(
-                Delimited(
-                    Ref("QuotedLiteralSegment"),
-                ),
-            ),
-            optional=True,
-        ),
-        Ref(
-            "CommentEqualsClauseSegment",
-            optional=True,
+            Ref("CommentEqualsClauseSegment"),
         ),
     )

@@ -3,13 +3,13 @@
 # computed by SQLFluff when running the tests. Please run
 # `python test/generate_parse_fixture_yml.py`  to generate them after adding or
 # altering SQL files.
-_hash: 15d7e1b7c5ab28d1d712720d719b1cecc66c2a454972c78e3425d6edfcd144ba
+_hash: f10c5e6b84f95c94af1c1ea7efd1d9152921183548a6e7ca565476859f57504b
 file:
 - statement:
     magic_cell_segment:
-      magic_start: "-- MAGIC %md\n"
+      magic_start: -- MAGIC %md
       magic_line: '-- MAGIC # Dummy Notebook'
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     select_statement:
       select_clause:
@@ -24,13 +24,13 @@ file:
             table_expression:
               table_reference:
                 naked_identifier: y
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     magic_cell_segment:
-    - magic_start: "-- MAGIC %python\n"
+    - magic_start: -- MAGIC %python
     - magic_line: "-- MAGIC foo = 'bar'"
     - magic_line: -- MAGIC print(foo)
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     select_statement:
       select_clause:
@@ -46,8 +46,8 @@ file:
               table_reference:
                 naked_identifier: b
 - statement_terminator: ;
-- statement_terminator: -- COMMAND ----------
+- command_cell: -- COMMAND ----------
 - statement:
     magic_cell_segment:
-      magic_start: "-- MAGIC %sh\n"
+      magic_start: -- MAGIC %sh
       magic_line: -- MAGIC echo heloworld

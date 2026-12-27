@@ -72,6 +72,9 @@ class Rule_CV10(BaseRule):
         "mysql",
         "sparksql",
     ]
+    # Dialects in which a string may be in three quotes, like '''a'''. In the
+    # others, that's a string in doubled quotes, so 'a' in single quotes.
+    _dialects_with_triple_quoted_strings = ["bigquery"]
 
     _quotes_mapping = {
         "single_quotes": {
@@ -111,9 +114,7 @@ class Rule_CV10(BaseRule):
         )
         for raw_slice in templated_raw_slices:
             pos_marker = context.segment.pos_marker
-            # Narrow Optional[PositionMarker] to non-None (for mypy). Use `is not
-            # None` rather than isinstance so it also holds for the RsSegment
-            # arena façade, whose pos_marker is a duck-typed marker object.
+            # Narrow Optional[PositionMarker] to non-None (for mypy).
             assert pos_marker is not None
 
             # Check whether the quote characters are inside the template.
@@ -165,6 +166,9 @@ class Rule_CV10(BaseRule):
             alternate_quote_char=self._quotes_mapping[preferred_quoted_literal_style][
                 "alternate_quote_char"
             ],
+            triple_quoted=(
+                context.dialect.name in self._dialects_with_triple_quoted_strings
+            ),
         )
 
         if fixed_string != context.segment.raw:
@@ -212,7 +216,11 @@ class Rule_CV10(BaseRule):
         return regex.sub(replacement, regex.sub(replacement, original))
 
     def _normalize_preferred_quoted_literal_style(
-        self, s: str, preferred_quote_char: str, alternate_quote_char: str
+        self,
+        s: str,
+        preferred_quote_char: str,
+        alternate_quote_char: str,
+        triple_quoted: bool,
     ) -> str:
         """Prefer `preferred_quote_char` but only if it doesn't cause more escaping.
 
@@ -223,7 +231,7 @@ class Rule_CV10(BaseRule):
         """
         value = s.lstrip(self._string_prefix_chars)
 
-        if value[:3] == preferred_quote_char * 3:
+        if triple_quoted and value[:3] == preferred_quote_char * 3:
             # In triple-quoted strings we are not replacing escaped quotes.
             # So nothing left to do and we can exit.
             return s
@@ -232,7 +240,7 @@ class Rule_CV10(BaseRule):
             # escapes or reduce the number of escapes using alternate_quote_char ?
             orig_quote = preferred_quote_char
             new_quote = alternate_quote_char
-        elif value[:3] == alternate_quote_char * 3:
+        elif triple_quoted and value[:3] == alternate_quote_char * 3:
             orig_quote = alternate_quote_char * 3
             new_quote = preferred_quote_char * 3
         elif value[0] == alternate_quote_char:
@@ -254,6 +262,22 @@ class Rule_CV10(BaseRule):
         escaped_new_quote = regex.compile(rf"([^\\]|^)\\((?:\\\\)*){new_quote}")
         escaped_orig_quote = regex.compile(rf"([^\\]|^)\\((?:\\\\)*){orig_quote}")
         body = s[first_quote_pos + len(orig_quote) : -len(orig_quote)]
+
+        if len(orig_quote) == 1 and regex.search(
+            rf"(?:[^\\]|^)(?:\\\\)*{regex.escape(orig_quote)}", body
+        ):
+            # SQL escapes an embedded quote by doubling it (``''`` / ``""``), but
+            # this normaliser (adapted from Black) only understands backslash
+            # escapes. A bare orig_quote in the body is therefore a doubled
+            # quote; re-quoting would copy it through unchanged and silently
+            # alter the literal's value. Leave it untouched, as the raw-string
+            # branch below already does when it cannot convert safely.
+            self.logger.debug(
+                "Body of %s uses quote-doubling escapes that this rule cannot "
+                "safely re-encode. Skipping.",
+                s,
+            )
+            return s
 
         if "r" in prefix.lower():
             if unescaped_new_quote.search(body):

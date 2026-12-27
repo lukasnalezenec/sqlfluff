@@ -370,3 +370,33 @@ CREATE TABLE myschema.user (
 CREATE TABLE my_table (
   interval  bigint
 );
+
+-- PostgreSQL 18: virtual generated columns (GENERATED ALWAYS AS (...) VIRTUAL)
+CREATE TABLE virtual_generated (
+    id bigint PRIMARY KEY,
+    is_small boolean GENERATED ALWAYS AS (id < 10) VIRTUAL,
+    full_name text GENERATED ALWAYS AS (first_name || ' ' || last_name) VIRTUAL
+);
+
+-- STORED form (pre-18, still valid)
+CREATE TABLE stored_generated (
+    id bigint PRIMARY KEY,
+    sum_col integer GENERATED ALWAYS AS (a + b) STORED
+);
+
+-- GENERATED ALWAYS AS (...) with no STORED/VIRTUAL keyword
+-- (optional in the grammar, though Postgres currently requires one at runtime;
+-- the dialect accepts the bare form for parser completeness)
+CREATE TABLE bare_generated (
+    id bigint PRIMARY KEY,
+    flag boolean GENERATED ALWAYS AS (id > 0)
+);
+
+-- PostgreSQL 18: NOT NULL constraints with NO INHERIT, NOT VALID, and table-level syntax
+CREATE TABLE not_null_constraints (
+    id bigint CONSTRAINT id_not_null NOT NULL NO INHERIT,
+    name text NOT NULL NOT VALID,
+    code text NOT NULL NO INHERIT NOT VALID,
+    email text,
+    CONSTRAINT email_not_null NOT NULL email NO INHERIT NOT VALID
+);

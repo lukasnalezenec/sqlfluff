@@ -115,6 +115,38 @@ test_pass_placeholder_spacing:
         AND TRUE
     ;
 
+fail_bigquery_whitespace_in_table_reference:
+  fail_str: SELECT * FROM my-project  .  dataset  .  tbl
+  fix_str: SELECT * FROM my-project.dataset.tbl
+  configs:
+    core:
+      dialect: bigquery
+
+fail_bigquery_newlines_in_table_reference:
+  fail_str: |
+    SELECT * FROM project
+        . dataset
+        . tbl
+  fix_str: |
+    SELECT * FROM project.dataset.tbl
+  configs:
+    core:
+      dialect: bigquery
+
+fail_bigquery_quoted_table_reference_whitespace:
+  fail_str: SELECT * FROM `project` . `dataset` . `tbl`
+  fix_str: SELECT * FROM `project`.`dataset`.`tbl`
+  configs:
+    core:
+      dialect: bigquery
+
+fail_bigquery_templated_table_reference_whitespace:
+  fail_str: SELECT * FROM {{ 'my-project' }} . dataset . tbl
+  fix_str: SELECT * FROM {{ 'my-project' }}.dataset.tbl
+  configs:
+    core:
+      dialect: bigquery
+
 fail_bigquery_whitespaces_in_function_reference:
   fail_str: SELECT dataset    .    AddFourAndDivide(5, 10)
   fix_str: SELECT dataset.AddFourAndDivide(5, 10)
@@ -181,3 +213,171 @@ fail_oracle_modulo_still_spaced:
   configs:
     core:
       dialect: oracle
+
+pass_oracle_multiset_operators:
+  # MULTISET EXCEPT/INTERSECT/UNION are multi-keyword operators, so the spaces
+  # between the keywords must not be removed.
+  pass_str: |
+    SELECT
+        a MULTISET UNION b AS u,
+        a MULTISET UNION DISTINCT b AS ud,
+        a MULTISET EXCEPT ALL b AS ea,
+        a MULTISET INTERSECT b AS i
+    FROM t
+  configs:
+    core:
+      dialect: oracle
+
+fail_oracle_multiset_operators_extra_spaces:
+  # Extra spacing inside the operator is still normalized to a single space.
+  fail_str: |
+    SELECT a MULTISET   UNION  ALL b AS u FROM t
+  fix_str: |
+    SELECT a MULTISET UNION ALL b AS u FROM t
+  configs:
+    core:
+      dialect: oracle
+
+pass_mysql_word_delimiter:
+  # Removing the space before a word delimiter would join it to the
+  # statement, e.g. `DELETE FROM tgo`.
+  pass_str: |
+    DELIMITER go
+    DELETE FROM t go
+    SET @b = 2 go
+  configs:
+    core:
+      dialect: mysql
+
+pass_consecutive_sign_indicators:
+  # Touching these would produce "--" and comment out the rest of the line, so
+  # the gap is left alone rather than reported as an unsatisfiable violation.
+  pass_str: |
+    SELECT 1 * - -5
+
+fail_consecutive_sign_indicators_outer_spacing:
+  # Only the gap which would build the comment marker is exempt - the space
+  # between the last sign indicator and its operand is still removed.
+  fail_str: |
+    SELECT 1 * - - - 5
+  fix_str: |
+    SELECT 1 * - - -5
+
+fail_consecutive_sign_indicators_trailing_code:
+  # The code after the pair must survive the fix.
+  fail_str: |
+    SELECT 1 * - - 5 AS c, 2 AS d
+  fix_str: |
+    SELECT 1 * - -5 AS c, 2 AS d
+
+fail_consecutive_sign_indicators_across_a_newline:
+  # An `:inline` constraint strips line breaks before any whitespace check
+  # runs, so the line break itself has to be exempt too - otherwise the two
+  # sign indicators end up adjacent and comment out the rest of the line.
+  fail_str: |
+    SELECT 1 * -
+    - 5 AS c, 2 AS d
+  fix_str: |
+    SELECT 1 * -
+    -5 AS c, 2 AS d
+  configs:
+    core:
+      dialect: ansi
+    layout:
+      type:
+        sign_indicator:
+          spacing_after: touch:inline
+
+fail_sign_indicator_across_a_newline_without_a_marker:
+  # The exemption is only for the marker. A single sign indicator still has
+  # its line break stripped as the config asks.
+  fail_str: |
+    SELECT 1 * -
+    5 AS c, 2 AS d
+  fix_str: |
+    SELECT 1 * -5 AS c, 2 AS d
+  configs:
+    core:
+      dialect: ansi
+    layout:
+      type:
+        sign_indicator:
+          spacing_after: touch:inline
+
+pass_consecutive_tildes:
+  # Touching these would produce "~~", which is the LIKE operator in Postgres
+  # and DuckDB, so the fixed query would no longer run.
+  pass_str: |
+    SELECT 8 | ~ ~4
+  configs:
+    core:
+      dialect: postgres
+
+fail_consecutive_tildes_outer_spacing:
+  # Only the gap between the two operators is exempt - the space between the
+  # last tilde and its operand is still removed.
+  fail_str: |
+    SELECT 8 | ~ ~ 4 AS c, 2 AS d
+  fix_str: |
+    SELECT 8 | ~ ~4 AS c, 2 AS d
+  configs:
+    core:
+      dialect: postgres
+
+fail_consecutive_tildes_across_a_newline:
+  # As with sign indicators, the line break is the only thing keeping the two
+  # tildes apart, so it isn't stripped.
+  fail_str: |
+    SELECT 8 | ~
+    ~ 4 AS c, 2 AS d
+  fix_str: |
+    SELECT 8 | ~
+    ~4 AS c, 2 AS d
+  configs:
+    core:
+      dialect: postgres
+    layout:
+      type:
+        tilde:
+          spacing_after: touch:inline
+
+fail_sign_indicator_before_other_prefix_operators:
+  # A prefix operator is never glued onto another operator, whichever of
+  # them comes first.
+  fail_str: |
+    SELECT 1 * - ~ 5, 1 * ~ - 5, 1 * + + 5
+  fix_str: |
+    SELECT 1 * - ~5, 1 * ~ -5, 1 * + +5
+
+test_pass_databricks_scripting_set_operators:
+  # The value assigned to a variable in a script is an expression.
+  # https://github.com/sqlfluff/sqlfluff/issues/9663
+  pass_str: |
+    BEGIN
+      SET full_name = first_name || last_name;
+      SET is_short = length(full_name) <= 10;
+    END;
+  configs:
+    core:
+      dialect: databricks
+
+test_fail_databricks_scripting_set_operators:
+  fail_str: |
+    BEGIN
+      SET full_name = first_name||last_name;
+    END;
+  fix_str: |
+    BEGIN
+      SET full_name = first_name || last_name;
+    END;
+  configs:
+    core:
+      dialect: databricks
+
+test_pass_sparksql_set_config_value:
+  # A config value is opaque text, so its spacing isn't changed.
+  pass_str: |
+    SET spark.sql.session.timeZone = America/New_York;
+  configs:
+    core:
+      dialect: sparksql

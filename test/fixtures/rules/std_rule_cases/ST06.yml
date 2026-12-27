@@ -157,6 +157,66 @@ test_merge_statement_with_cte_ignored:
     WHEN NOT MATCHED THEN
     INSERT (b) VALUES (c)
 
+# These statements take the query's values by position, so reordering the
+# targets would write them to the wrong columns or variables.
+test_pass_update_set_column_list_postgres:
+  pass_str: |
+    UPDATE t SET (a, b) = (SELECT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_update_set_column_list_sqlite:
+  pass_str: |
+    UPDATE t SET (a, b) = (SELECT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: sqlite
+
+test_pass_set_variables_bigquery:
+  pass_str: |
+    SET (a, b) = (SELECT AS STRUCT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: bigquery
+
+test_pass_set_variables_snowflake:
+  pass_str: |
+    SET (a, b) = (SELECT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_set_variables_databricks:
+  pass_str: |
+    SET VAR (a, b) = (SELECT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: databricks
+
+test_pass_set_variables_sparksql:
+  pass_str: |
+    SET VAR (a, b) = (SELECT max(w), x FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: sparksql
+
+test_pass_copy_into_snowflake:
+  pass_str: |
+    COPY INTO t (a, b) FROM (SELECT upper($1), $2 FROM @s);
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_update_where_subquery_still_reordered:
+  fail_str: |
+    UPDATE t SET a = 1 WHERE EXISTS (SELECT max(w), x FROM s GROUP BY x);
+  fix_str: |
+    UPDATE t SET a = 1 WHERE EXISTS (SELECT x, max(w) FROM s GROUP BY x);
+  configs:
+    core:
+      dialect: postgres
+
 test_create_table_as_select_statements_ignored:
   pass_str: |
     CREATE TABLE new_table AS (
@@ -379,3 +439,706 @@ test_fail_create_view_without_explicit_columns_tsql:
       e.department,
       TRY_CAST(e.id AS INT) AS employee_id
     FROM employees e
+
+test_pass_create_view_with_explicit_columns_bigquery:
+  configs:
+    core:
+      dialect: bigquery
+  pass_str: |
+    CREATE VIEW v (nm, i, d) AS
+    SELECT
+      e.name,
+      TRY_CAST(e.id AS INT) AS eid,
+      e.dept
+    FROM employees e
+
+test_pass_create_view_with_explicit_columns_clickhouse:
+  configs:
+    core:
+      dialect: clickhouse
+  pass_str: |
+    CREATE VIEW v (nm, i, d) AS
+    SELECT
+      e.name,
+      TRY_CAST(e.id AS INT) AS eid,
+      e.dept
+    FROM employees e
+
+test_pass_create_view_with_explicit_quoted_columns_clickhouse:
+  configs:
+    core:
+      dialect: clickhouse
+  pass_str: |
+    CREATE VIEW v (`nm`, `i`, `d`) AS
+    SELECT
+      e.name,
+      TRY_CAST(e.id AS INT) AS eid,
+      e.dept
+    FROM employees e
+
+test_fail_fix_qualified_reference_with_parameterised_cast_snowflake:
+  # Regression test for #7192. The existing `::` cases cover simple targets
+  # (`b::int`, `'a'::varchar`); this pins the combination that was reported as
+  # unfixable: a function call wrapping a qualified reference, cast to a
+  # parameterised type.
+  configs:
+    core:
+      dialect: snowflake
+  fail_str: |
+    select
+      de.a,
+      de.ordered,
+      *,
+      case when b > 0 then 'pos' else 'non_pos' end as b_label,
+      coalesce(b, 0) as b_coalesced,
+      COALESCE(de.ordered, 0)::NUMBER(38, 4) AS ordered,
+      c
+    from tbl
+  line_numbers: [1]
+
+  fix_str: |
+    select
+      *,
+      de.a,
+      de.ordered,
+      c,
+      case when b > 0 then 'pos' else 'non_pos' end as b_label,
+      coalesce(b, 0) as b_coalesced,
+      COALESCE(de.ordered, 0)::NUMBER(38, 4) AS ordered
+    from tbl
+
+test_fail_no_fix_trailing_inline_comments:
+  # Reordering the select targets would leave the inline comments behind,
+  # silently attaching each one to the wrong column. Flag the ordering but
+  # do not autofix it.
+  fail_str: |
+    SELECT
+        (a - b) AS calc_alias,  -- calc_alias comment
+        a AS a_alias  -- a_alias comment
+    FROM
+        tbl
+  line_numbers: [1]
+
+test_fail_no_fix_trailing_comment_on_final_target:
+  # The final target's trailing comment sits outside the select clause, in
+  # its parent, so it needs checking separately from the ones inside.
+  fail_str: |
+    SELECT
+        (a - b) AS calc_alias,
+        a AS a_alias  -- a_alias comment
+    FROM
+        tbl
+  line_numbers: [1]
+
+test_pass_ordered_select_with_inline_comments:
+  # Already in the right order, so nothing moves and the comments are safe.
+  pass_str: |
+    SELECT
+        a AS a_alias,  -- a_alias comment
+        (a - b) AS calc_alias  -- calc_alias comment
+    FROM
+        tbl
+
+test_fail_fix_comment_nested_inside_target:
+  # A comment inside a target's own body travels with that target, so it can
+  # never be re-assigned and must not withhold the fix.
+  fail_str: |
+    SELECT
+        (SELECT max(x) /* inner note */ FROM t2) AS c,
+        a
+    FROM tbl
+  fix_str: |
+    SELECT
+        a,
+        (SELECT max(x) /* inner note */ FROM t2) AS c
+    FROM tbl
+
+test_fail_no_fix_trailing_comment_inside_cte:
+  # Inside a bracketed CTE the final target's trailing comment sits beside the
+  # closing bracket, further out than the select clause's own parent.
+  fail_str: |
+    WITH defaults AS (
+        SELECT
+            (1 + 1) AS calc_default,
+            0 AS simple_default -- fallback value used when no match is found
+    )
+    SELECT t.id, COALESCE(t.val, d.calc_default) AS val
+    FROM my_table AS t
+    CROSS JOIN defaults AS d
+  line_numbers: [2]
+
+test_fail_fix_comment_outside_nested_select:
+  # The outer comment is not attached to either target in the nested SELECT,
+  # so it must not prevent those targets from being reordered.
+  fail_str: |
+    SELECT (SELECT (a - b) AS calc, a) AS nested -- outer note
+    FROM tbl
+  fix_str: |
+    SELECT (SELECT a, (a - b) AS calc) AS nested -- outer note
+    FROM tbl
+
+test_fail_fix_comment_on_unchanged_first_target:
+  fail_str: |
+    SELECT
+        id,  -- primary key, always first regardless of ordering
+        (a - b) AS calc,
+        name
+    FROM tbl
+  fix_str: |
+    SELECT
+        id,  -- primary key, always first regardless of ordering
+        name,
+        (a - b) AS calc
+    FROM tbl
+
+test_fail_fix_leading_comment_on_unchanged_target:
+  fail_str: |
+    SELECT
+        -- primary key
+        id,
+        (a - b) AS calc,
+        name
+    FROM tbl
+  fix_str: |
+    SELECT
+        -- primary key
+        id,
+        name,
+        (a - b) AS calc
+    FROM tbl
+
+test_fail_fix_comment_on_unchanged_final_target:
+  fail_str: |
+    SELECT (a - b) AS calc, name, SUM(c) -- total
+    FROM tbl
+  fix_str: |
+    SELECT name, (a - b) AS calc, SUM(c) -- total
+    FROM tbl
+
+test_fail_fix_comment_on_unchanged_final_target_in_cte:
+  fail_str: |
+    WITH totals AS (
+        SELECT (a - b) AS calc, name, SUM(c) -- total
+    )
+    SELECT * FROM totals
+  fix_str: |
+    WITH totals AS (
+        SELECT name, (a - b) AS calc, SUM(c) -- total
+    )
+    SELECT * FROM totals
+
+test_fail_no_fix_leading_comment_on_moved_target:
+  fail_str: |
+    SELECT
+        id,
+        -- calculation
+        (a - b) AS calc,
+        name
+    FROM tbl
+  line_numbers: [1]
+
+test_fail_fix_trailing_block_comment_on_unchanged_target:
+  fail_str: |
+    SELECT
+        id, /* primary key */
+        (a - b) AS calc,
+        name
+    FROM tbl
+  fix_str: |
+    SELECT
+        id, /* primary key */
+        name,
+        (a - b) AS calc
+    FROM tbl
+
+test_fail_no_fix_block_comment_between_unchanged_and_moved_targets:
+  # A block comment on the same line as both targets could annotate either.
+  fail_str: SELECT id, /* calculation */ (a - b) AS calc, name FROM tbl
+  line_numbers: [1]
+
+test_fail_fix_comment_after_from_clause:
+  fail_str: |
+    SELECT (a - b) AS calc, name FROM tbl -- table comment
+  fix_str: |
+    SELECT name, (a - b) AS calc FROM tbl -- table comment
+
+test_fail_no_fix_comment_before_final_comma:
+  fail_str: |
+    SELECT
+        (a - b) AS calc,
+        name
+        -- name comment
+        ,
+    FROM tbl
+  line_numbers: [1]
+
+test_fail_no_fix_block_comment_before_final_comma:
+  fail_str: |
+    SELECT
+        (a - b) AS calc,
+        name
+        /* name comment */ ,
+    FROM tbl
+  line_numbers: [1]
+
+test_fail_fix_comment_before_final_comma_on_unchanged_target:
+  fail_str: |
+    SELECT
+        (a - b) AS calc, name, SUM(c)
+        -- total
+        ,
+    FROM tbl
+  fix_str: |
+    SELECT
+        name, (a - b) AS calc, SUM(c)
+        -- total
+        ,
+    FROM tbl
+
+test_fail_no_fix_standalone_comment_after_moved_target:
+  fail_str: |
+    SELECT
+        (a - b) AS calc1,
+        x,
+        -- one line comment
+        SUM(c) AS total
+    FROM tbl
+  line_numbers: [1]
+
+test_fail_no_fix_standalone_block_comment_after_moved_target:
+  fail_str: |
+    SELECT
+        (a - b) AS calc1,
+        x,
+        /* x comment */
+        SUM(c) AS total
+    FROM tbl
+  line_numbers: [1]
+
+test_fail_fix_standalone_comment_between_unchanged_targets:
+  fail_str: |
+    SELECT
+        id,
+        -- name
+        name,
+        (a - b) AS calc,
+        other
+    FROM tbl
+  fix_str: |
+    SELECT
+        id,
+        -- name
+        name,
+        other,
+        (a - b) AS calc
+    FROM tbl
+
+test_fail_fix_at_end_of_file:
+  fail_str: SELECT (a - b) AS calc, name
+  fix_str: SELECT name, (a - b) AS calc
+
+test_pass_cte_with_explicit_column_list:
+  pass_str: |
+    WITH c (x, y) AS (SELECT a + 1, b FROM t)
+    SELECT x, y FROM c
+
+test_pass_cte_with_single_explicit_column:
+  pass_str: |
+    WITH c (x) AS (SELECT a + 1 FROM t) SELECT x FROM c
+
+test_pass_cte_with_explicit_column_list_snowflake:
+  configs:
+    core:
+      dialect: snowflake
+  pass_str: |
+    WITH c (x, y) AS (SELECT a + 1, b FROM t)
+    SELECT x, y FROM c
+
+test_pass_derived_table_with_explicit_column_list_postgres:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT s.x, s.y FROM (SELECT a + 1, b FROM t) AS s (x, y)
+
+test_pass_lateral_with_explicit_column_list_postgres:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT s.x, s.y FROM LATERAL (SELECT a + 1, b FROM t) AS s (x, y)
+
+test_pass_create_table_as_select_postgres:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    CREATE TABLE t2 (x, y) AS SELECT a + 1, b FROM t
+
+test_fail_cte_without_explicit_column_list:
+  fail_str: |
+    WITH c AS (SELECT a + 1 AS x, b AS y FROM t) SELECT x, y FROM c
+  fix_str: |
+    WITH c AS (SELECT b AS y, a + 1 AS x FROM t) SELECT x, y FROM c
+
+test_fail_derived_table_without_explicit_column_list_postgres:
+  configs:
+    core:
+      dialect: postgres
+  fail_str: |
+    SELECT s.x, s.y FROM (SELECT a + 1 AS x, b AS y FROM t) AS s
+  fix_str: |
+    SELECT s.x, s.y FROM (SELECT b AS y, a + 1 AS x FROM t) AS s
+
+test_fail_cte_without_column_list_before_insert_unchanged:
+  fail_str: |
+    WITH c AS (SELECT a + 1 AS x, b AS y FROM t) INSERT INTO t2 SELECT x, y FROM c
+  fix_str: |
+    WITH c AS (SELECT b AS y, a + 1 AS x FROM t) INSERT INTO t2 SELECT x, y FROM c
+
+test_fail_nested_derived_table_named_projection_in_bound_cte:
+  fail_str: |
+    WITH c (x, y) AS (
+        SELECT s.p, s.q
+        FROM (SELECT a + 1 AS p, b AS q FROM t) AS s
+    )
+    SELECT x, y FROM c
+  fix_str: |
+    WITH c (x, y) AS (
+        SELECT s.p, s.q
+        FROM (SELECT b AS q, a + 1 AS p FROM t) AS s
+    )
+    SELECT x, y FROM c
+
+test_fail_nested_derived_table_named_projection_in_bound_derived_table:
+  configs:
+    core:
+      dialect: postgres
+  fail_str: |
+    SELECT d.x, d.y
+    FROM (
+        SELECT s.p, s.q
+        FROM (SELECT a + 1 AS p, b AS q FROM t) AS s
+    ) AS d (x, y);
+  fix_str: |
+    SELECT d.x, d.y
+    FROM (
+        SELECT s.p, s.q
+        FROM (SELECT b AS q, a + 1 AS p FROM t) AS s
+    ) AS d (x, y);
+
+test_fail_nested_cte_named_projection_in_bound_cte:
+  fail_str: |
+    WITH c (x, y) AS (
+        WITH d AS (SELECT a + 1 AS p, b AS q FROM t)
+        SELECT p, q FROM d
+    )
+    SELECT x, y FROM c;
+  fix_str: |
+    WITH c (x, y) AS (
+        WITH d AS (SELECT b AS q, a + 1 AS p FROM t)
+        SELECT p, q FROM d
+    )
+    SELECT x, y FROM c;
+
+test_pass_create_table_as_select_postgres_without_column_list:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    CREATE TABLE t2 AS SELECT a + 1, b FROM t
+
+test_pass_create_table_as_select_redshift_with_column_list:
+  configs:
+    core:
+      dialect: redshift
+  pass_str: |
+    CREATE TABLE t2 (x, y) AS SELECT a + 1, b FROM t
+
+test_pass_create_table_as_select_redshift_without_column_list:
+  configs:
+    core:
+      dialect: redshift
+  pass_str: |
+    CREATE TABLE t2 AS SELECT a + 1, b FROM t
+
+test_pass_create_table_as_select_vertica_with_column_list:
+  configs:
+    core:
+      dialect: vertica
+  pass_str: |
+    CREATE TABLE t2 (x, y) AS SELECT a + 1, b FROM t
+
+test_pass_create_table_as_select_vertica_without_column_list:
+  configs:
+    core:
+      dialect: vertica
+  pass_str: |
+    CREATE TABLE t2 AS SELECT a + 1, b FROM t
+
+test_pass_cte_column_list_set_expression:
+  pass_str: |
+    WITH c (x, y) AS (
+        SELECT a + 1, b FROM t
+        UNION ALL
+        SELECT a + 2, b FROM t
+    )
+    SELECT x, y FROM c
+
+test_pass_cte_column_list_with_compound_output:
+  pass_str: |
+    WITH c (x, y) AS (
+        WITH d AS (SELECT a, b FROM t)
+        SELECT a + 1, b FROM d
+    )
+    SELECT x, y FROM c
+
+test_pass_derived_table_column_list_set_expression_postgres:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT s.x, s.y FROM (
+        SELECT a + 1, b FROM t
+        UNION ALL
+        SELECT a + 2, b FROM t
+    ) AS s (x, y)
+
+test_fail_mixed_cte_set_expression_partial_wildcard:
+  # T1 is referenced via SELECT * in a set expression (order-sensitive, skip),
+  # while T2 is referenced with explicit columns (not order-sensitive, fix).
+  # Also exercises caching the WITH statement's set-wildcard table references
+  # across multiple violating CTEs in the same query.
+  fail_str: |
+    WITH T1 AS (
+      SELECT
+        CASE WHEN COL > 1 THEN 'x' ELSE 'y' END AS A,
+        COL AS B
+      FROM T
+    ),
+    T2 AS (
+      SELECT
+        COALESCE(COL, 0) AS A,
+        COL AS B
+      FROM T
+    ),
+    T3 AS (
+      SELECT
+        COALESCE(COL, 1) AS A,
+        COL AS B
+      FROM T
+    )
+    SELECT * FROM T1
+    UNION ALL
+    SELECT A, B FROM T2
+    UNION ALL
+    SELECT A, B FROM T3;
+  fix_str: |
+    WITH T1 AS (
+      SELECT
+        CASE WHEN COL > 1 THEN 'x' ELSE 'y' END AS A,
+        COL AS B
+      FROM T
+    ),
+    T2 AS (
+      SELECT
+        COL AS B,
+        COALESCE(COL, 0) AS A
+      FROM T
+    ),
+    T3 AS (
+      SELECT
+        COL AS B,
+        COALESCE(COL, 1) AS A
+      FROM T
+    )
+    SELECT * FROM T1
+    UNION ALL
+    SELECT A, B FROM T2
+    UNION ALL
+    SELECT A, B FROM T3;
+
+test_pass_cte_used_in_set_under_outer_wildcard_select:
+  # Outer SELECT * wraps a set_expression referencing T1 and T2.
+  pass_str: |
+    WITH T1 AS (
+      SELECT
+        CASE WHEN COL > 1 THEN 'x' ELSE 'y' END AS A,
+        COL AS B
+      FROM T
+    ),
+    T2 AS (
+      SELECT
+        COALESCE(COL, 0) AS A,
+        COL AS B
+      FROM T
+    )
+    SELECT * FROM (
+      SELECT A, B FROM T1
+      UNION ALL
+      SELECT A, B FROM T2
+    ) AS u;
+
+# Row-value comparisons bind the subquery output by position. Reordering the
+# select targets changes which column is compared with which operand.
+test_pass_row_value_in_subquery:
+  pass_str: |
+    SELECT id FROM a WHERE (id, x) IN (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_in_subquery_postgres:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a WHERE (id, x) IN (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_not_in_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a WHERE (id, x) NOT IN (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_in_subquery_leading_not:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a WHERE NOT (id, x) IN (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_comparison_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a
+    WHERE (id, x) = (SELECT max(w), x FROM b WHERE x = 1 GROUP BY x)
+        OR (id, x) <> (SELECT max(w), x FROM b WHERE x = 2 GROUP BY x)
+        OR (id, x) != (SELECT max(w), x FROM b WHERE x = 3 GROUP BY x)
+        OR (id, x) < (SELECT max(w), x FROM b WHERE x = 4 GROUP BY x)
+        OR (id, x) <= (SELECT max(w), x FROM b WHERE x = 5 GROUP BY x)
+        OR (id, x) > (SELECT max(w), x FROM b WHERE x = 6 GROUP BY x)
+        OR (id, x) >= (SELECT max(w), x FROM b WHERE x = 7 GROUP BY x);
+
+test_pass_row_value_quantified_comparison_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a
+    WHERE (id, x) = ANY (SELECT max(w), x FROM b GROUP BY x)
+        OR (id, x) <> ALL (SELECT max(w), x FROM b GROUP BY x)
+        OR (id, x) >= SOME (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_distinct_from_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a
+    WHERE (id, x) IS DISTINCT FROM (SELECT max(w), x FROM b GROUP BY x)
+        OR (id, x) IS NOT DISTINCT FROM (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_row_constructor_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a
+    WHERE ROW(id, x) IN (SELECT max(w), x FROM b GROUP BY x)
+        OR ROW(id, x) = (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_in_extra_parentheses:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a WHERE ((id, x)) IN ((SELECT max(w), x FROM b GROUP BY x));
+
+test_pass_row_value_reversed_comparison_subquery:
+  configs:
+    core:
+      dialect: postgres
+  pass_str: |
+    SELECT id FROM a
+    WHERE (SELECT max(w), x FROM b GROUP BY x) = (id, x)
+        OR (SELECT max(w), x FROM b GROUP BY x) IS DISTINCT FROM (id, x)
+        OR (SELECT max(w), x FROM b GROUP BY x) IS NOT DISTINCT FROM (id, x);
+
+test_fail_row_value_in_nested_projection_still_reordered:
+  configs:
+    core:
+      dialect: postgres
+  fail_str: |
+    SELECT id FROM a WHERE (id, x) IN (
+        SELECT max(s.m), s.x
+        FROM (SELECT max(w) AS m, x FROM b GROUP BY x) AS s
+        GROUP BY s.x
+    );
+  fix_str: |
+    SELECT id FROM a WHERE (id, x) IN (
+        SELECT max(s.m), s.x
+        FROM (SELECT x, max(w) AS m FROM b GROUP BY x) AS s
+        GROUP BY s.x
+    );
+
+test_fail_row_value_in_with_inner_still_reordered:
+  configs:
+    core:
+      dialect: postgres
+  fail_str: |
+    SELECT id FROM a WHERE (id, x) IN (
+        WITH c AS (SELECT max(w) AS m, x FROM b GROUP BY x)
+        SELECT max(m), x FROM c GROUP BY x
+    );
+  fix_str: |
+    SELECT id FROM a WHERE (id, x) IN (
+        WITH c AS (SELECT x, max(w) AS m FROM b GROUP BY x)
+        SELECT max(m), x FROM c GROUP BY x
+    );
+
+test_fail_scalar_in_subquery_still_reordered:
+  fail_str: |
+    SELECT id FROM a WHERE id IN (SELECT max(w), x FROM b GROUP BY x);
+  fix_str: |
+    SELECT id FROM a WHERE id IN (SELECT x, max(w) FROM b GROUP BY x);
+
+test_fail_exists_subquery_still_reordered:
+  fail_str: |
+    SELECT id FROM a WHERE EXISTS (SELECT max(w), x FROM b);
+  fix_str: |
+    SELECT id FROM a WHERE EXISTS (SELECT x, max(w) FROM b);
+
+test_fail_scalar_subquery_is_null_still_reordered:
+  fail_str: |
+    SELECT id FROM a WHERE (SELECT max(w), x FROM b) IS NULL;
+  fix_str: |
+    SELECT id FROM a WHERE (SELECT x, max(w) FROM b) IS NULL;
+
+test_fail_row_value_in_or_scalar_in:
+  configs:
+    core:
+      dialect: postgres
+  fail_str: |
+    SELECT id FROM a
+    WHERE (id, x) IN (SELECT max(w), x FROM b GROUP BY x)
+        OR id IN (SELECT max(w) AS m, x FROM c GROUP BY x);
+  fix_str: |
+    SELECT id FROM a
+    WHERE (id, x) IN (SELECT max(w), x FROM b GROUP BY x)
+        OR id IN (SELECT x, max(w) AS m FROM c GROUP BY x);
+
+test_pass_row_value_global_in_subquery_clickhouse:
+  configs:
+    core:
+      dialect: clickhouse
+  pass_str: |
+    SELECT id FROM a WHERE (id, x) GLOBAL IN (SELECT max(w), x FROM b GROUP BY x);
+
+test_pass_row_value_global_not_in_subquery_clickhouse:
+  configs:
+    core:
+      dialect: clickhouse
+  pass_str: |
+    SELECT id FROM a
+    WHERE (id, x) GLOBAL NOT IN (SELECT max(w), x FROM b GROUP BY x);

@@ -1,5 +1,7 @@
 """Basic code analysis tools for SELECT statements."""
 
+import weakref
+from collections.abc import Iterator
 from typing import NamedTuple, Optional, cast
 
 from sqlfluff.core.dialects.base import Dialect
@@ -109,36 +111,145 @@ def _get_hint_refs(segment: BaseSegment) -> set[int]:
     return hint_ref_ids
 
 
+def _iter_with_expression_scopes(
+    with_expression: BaseSegment,
+) -> Iterator[tuple[BaseSegment, frozenset[str]]]:
+    """Yield each expression of a WITH expression and the variables it can use.
+
+    BigQuery's ``WITH(a AS 1, b AS a + 1, a + b)`` declares ``a`` and ``b`` in
+    place. Each expression can use the variables declared before it, so those
+    references name a variable, not a column of a table in the FROM clause.
+    See: https://github.com/sqlfluff/sqlfluff/issues/8608
+    """
+    bracketed = with_expression.get_child("bracketed")
+    assert bracketed
+    declared: set[str] = set()
+    variable: Optional[str] = None
+    for child in bracketed.get_children(
+        "naked_identifier", "quoted_identifier", "expression"
+    ):
+        # BigQuery reads `a` and a as the same name.
+        if not child.is_type("expression"):
+            variable = child.raw_upper.strip("`")
+            continue
+        yield child, frozenset(declared)
+        # A variable is in scope only after its own assignment.
+        if variable:
+            declared.add(variable)
+            variable = None
+
+
+def _get_enclosing_with_expression_variables(segment: BaseSegment) -> frozenset[str]:
+    """Get the variables of the WITH expressions around a select.
+
+    In ``WITH(a AS 1, (SELECT a FROM t1 JOIN t2 ON t1.id = t2.id))`` the
+    subquery uses the variable ``a``, which the WITH expression around it
+    declares.
+    """
+    variables: set[str] = set()
+    branch: Optional[BaseSegment] = None
+    below = segment
+    parent = segment.get_parent()
+    while parent:
+        ancestor = parent[0]
+        # The path from a WITH expression to the select goes through its
+        # brackets, then through the expression that holds the select.
+        if ancestor.is_type("with_expression"):
+            for expression, declared in _iter_with_expression_scopes(ancestor):
+                if expression is branch:
+                    variables |= declared
+        branch, below = below, ancestor
+        parent = ancestor.get_parent()
+    return frozenset(variables)
+
+
+def _get_with_expression_refs(segment: BaseSegment) -> set[int]:
+    """Get the ids of object references to the variables of a WITH expression."""
+    with_ref_ids: set[int] = set()
+    scopes = [(segment, _get_enclosing_with_expression_variables(segment))]
+    for with_expression in segment.recursive_crawl(
+        "with_expression",
+        no_recursive_seg_type=["select_statement", "merge_statement"],
+    ):
+        scopes.extend(_iter_with_expression_scopes(with_expression))
+    for scope, declared in scopes:
+        if not declared:
+            continue
+        for ref in scope.recursive_crawl(
+            "object_reference",
+            no_recursive_seg_type=["select_statement", "merge_statement"],
+        ):
+            name = ref.get_child("naked_identifier", "quoted_identifier")
+            if name and name.raw_upper.strip("`") in declared:
+                with_ref_ids.add(ref.uuid)
+    return with_ref_ids
+
+
 def _get_object_references(
     segment: BaseSegment,
-    # Segment uuids to exclude (hint/struct-alias/except refs). Keyed by uuid,
-    # not id(): the RsSegment arena façade yields a fresh wrapper per crawl, so
-    # object identity isn't stable across the two crawls — uuid is (and it's
-    # exact per node on the native path too).
+    # Segment uuids to exclude (hint/struct-alias/except refs).
     exclude_ids: Optional[set[int]] = None,
 ) -> list[ObjectReferenceSegment]:
     return list(
         cast(ObjectReferenceSegment, _seg)
         for _seg in segment.recursive_crawl(
             "object_reference",
-            no_recursive_seg_type=["select_statement", "merge_statement"],
+            no_recursive_seg_type=[
+                "select_statement",
+                "merge_statement",
+                # `TABLE t ORDER BY a`, short for `SELECT * FROM t ORDER BY a`.
+                "explicit_table",
+            ],
         )
-        # Exclude collation references - they inherit from ObjectReferenceSegment
-        # but should not be treated as column/table references for linting purposes
-        if not _seg.is_type("collation_reference")
+        # Exclude collation and model references - they inherit from
+        # ObjectReferenceSegment but should not be treated as column/table
+        # references for linting purposes
+        if not _seg.is_type("collation_reference", "model_reference")
         # Exclude references that are aliases inside STRUCT() functions
         and (exclude_ids is None or _seg.uuid not in exclude_ids)
     )
+
+
+# Analysis per select segment, shared by every rule which asks for it.
+# Segments are immutable, so a result holds while its segment is alive. Keyed
+# by id() as segments compare by content; the weakref guards against a reused
+# id and evicts the entry. The entry leaves out the select itself, so it
+# doesn't keep it alive.
+_INFO_CACHE: dict[
+    tuple[int, Optional[str]],
+    tuple["weakref.ref[BaseSegment]", Optional[tuple[list, ...]]],
+] = {}
 
 
 def get_select_statement_info(
     segment: BaseSegment, dialect: Optional[Dialect], early_exit: bool = True
 ) -> Optional[SelectStatementColumnsAndTables]:
     """Analyze a select statement: targets, aliases, etc. Return info."""
+    key = (id(segment), dialect.name if dialect else None)
+    entry = _INFO_CACHE.get(key)
+    if entry is None or entry[0]() is not segment:
+        info = _get_select_statement_info(segment, dialect)
+        entry = (
+            weakref.ref(segment, lambda _, key=key: _INFO_CACHE.pop(key, None)),  # type: ignore[misc]
+            tuple(info[1:]) if info else None,
+        )
+        _INFO_CACHE[key] = entry
+    fields = entry[1]
+    if fields is None:
+        return None
+    # As _get_select_statement_info() exits early: no table or value table
+    # function aliases.
+    if early_exit and not fields[0] and not fields[1]:
+        return None
+    # Fresh lists each time, as callers may extend what they get back.
+    return SelectStatementColumnsAndTables(segment, *(list(f) for f in fields))
+
+
+def _get_select_statement_info(
+    segment: BaseSegment, dialect: Optional[Dialect]
+) -> Optional[SelectStatementColumnsAndTables]:
     assert segment.is_type("select_statement")
     table_aliases, standalone_aliases = get_aliases_from_select(segment, dialect)
-    if early_exit and not table_aliases and not standalone_aliases:
-        return None
 
     # Iterate through all the references, both in the select clause, but also
     # potential others.
@@ -195,6 +306,7 @@ def get_select_statement_info(
         for table_expression in fc.recursive_crawl(
             "table_expression", no_recursive_seg_type="select_statement"
         ):
+            _dialect_name = dialect.name if dialect else None
             for seg in table_expression.iter_segments():
                 # table references can get tricky with what is a schema, table,
                 # project, or column. It may be best for now to use the redshift
@@ -202,8 +314,22 @@ def get_select_statement_info(
                 # in AL05. However, this solves finding other types of references
                 # in functions such as LATERAL FLATTEN.
                 if not seg.is_type("table_reference"):
-                    reference_buffer += _get_object_references(seg)
-                elif is_qualified(seg, dialect.name if dialect else None):
+                    for reference in _get_object_references(seg):
+                        if reference.is_type("table_reference"):
+                            # A table declared inside this expression rather
+                            # than beside it: dialects that allow a bracketed
+                            # join as a join target (T-SQL's
+                            # ``((b JOIN c) JOIN d)``) nest the whole join
+                            # under one table_expression, so its tables arrive
+                            # here. They are declarations, not columns, and
+                            # RF02 reads this buffer as column references.
+                            # Route them exactly as a table_reference sitting
+                            # directly under the expression is routed below.
+                            if is_qualified(reference, _dialect_name):
+                                table_reference_buffer.append(reference)
+                        else:
+                            reference_buffer.append(reference)
+                elif is_qualified(seg, _dialect_name):
                     table_reference_buffer += _get_object_references(seg)
         for join_clause in fc.recursive_crawl(
             "join_clause", no_recursive_seg_type="select_statement"
@@ -223,6 +349,20 @@ def get_select_statement_info(
                             using_cols.append(subseg)
                     seen_using = False
 
+    # References to the variables of a BigQuery WITH expression name a variable,
+    # not a column, and can appear in any clause. See:
+    # https://github.com/sqlfluff/sqlfluff/issues/8608
+    with_expression_ref_ids = _get_with_expression_refs(segment)
+    # A table_reference (e.g. SQLite's ``x IN tbl``) names a table, not a
+    # column, so keep it out of reference_buffer (which column-reference rules
+    # like RF01, RF02, and RF03 inspect).
+    reference_buffer = [
+        ref
+        for ref in reference_buffer
+        if ref.uuid not in with_expression_ref_ids
+        and not ref.is_type("table_reference")
+    ]
+
     return SelectStatementColumnsAndTables(
         select_statement=segment,
         table_aliases=table_aliases or [],
@@ -233,6 +373,80 @@ def get_select_statement_info(
         using_cols=using_cols,
         table_reference_buffer=table_reference_buffer,
     )
+
+
+def get_variable_names(
+    parent_stack: tuple[BaseSegment, ...], dialect_name: str
+) -> set[str]:
+    """Get the names of the variables and parameters which a query can use.
+
+    ``parent_stack`` holds the segments around the query, from the file down. In
+    BigQuery, the names include the variables of the ``DECLARE`` statements at the
+    top of the file and in the ``BEGIN`` blocks around the query, assuming that a
+    variable is declared before it is used. In the body of a function or
+    procedure, the variables of the script around it don't count. The names are
+    in lower case and without backticks.
+    """
+    sql_variables: set[str] = set()
+
+    # Check for bigquery declared variables. These may only exist at the top of
+    # the file or at the beginning of a `BEGIN` block, and are only visible within
+    # that block, including the blocks nested in it. The body of a function or
+    # procedure can't see the variables of the script around it.
+    if dialect_name == "bigquery":
+        routine = max(
+            (
+                idx
+                for idx, segment in enumerate(parent_stack)
+                if segment.is_type(
+                    "create_function_statement",
+                    "create_procedure_statement",
+                    "create_table_function_statement",
+                )
+            ),
+            default=0,
+        )
+        sql_variables |= {
+            identifier.raw.strip("`").lower()
+            for block in parent_stack[routine:]
+            if block is parent_stack[0] or block.is_type("begin_statement")
+            for declare in block.recursive_crawl(
+                "declare_segment", no_recursive_seg_type="begin_statement"
+            )
+            for identifier in declare.get_children("identifier")
+        }
+        sql_variables |= {
+            name.raw.strip("`").lower()
+            for name in _iter_bigquery_parameters(parent_stack[routine:])
+        }
+
+    # TODO: Add any additional dialect specific variable names
+
+    return sql_variables
+
+
+def _iter_bigquery_parameters(
+    parent_stack: tuple[BaseSegment, ...],
+) -> Iterator[BaseSegment]:
+    """Get the names of the parameters and loop variables visible in a query.
+
+    Parameters are only visible within the function or procedure which defines
+    them, and loop variables only within the body of the loop.
+    """
+    for idx, parent in enumerate(parent_stack):
+        if parent.is_type("create_function_statement", "create_procedure_statement"):
+            for parameter_list in parent.get_children(
+                "function_parameter_list", "procedure_parameter_list"
+            ):
+                for bracketed in parameter_list.get_children("bracketed"):
+                    yield from bracketed.get_children("parameter")
+        elif parent.is_type("create_table_function_statement"):
+            for bracketed in parent.get_children("bracketed"):
+                for definition in bracketed.get_children("column_definition"):
+                    yield from definition.get_children("identifier")
+        elif parent.is_type("for_in_statements"):
+            # The loop itself is the parent of its body.
+            yield from parent_stack[idx - 1].get_children("identifier")
 
 
 def get_aliases_from_select(
@@ -248,8 +462,6 @@ def get_aliases_from_select(
     if not fc:
         # If there's no from clause then just abort.
         return None, None
-    # Duck-type-safe check: works for both a native ``BaseSegment`` and the
-    # Rust-arena ``RsSegment`` façade (which is not an instance of these classes).
     assert fc.is_type(FromClauseSegment.type, JoinClauseSegment.type)
     dialect_name = dialect.name if dialect else None
     aliases = get_from_clause_aliases(fc, dialect_name)
@@ -260,6 +472,7 @@ def get_aliases_from_select(
     standalone_aliases += _get_pivot_table_aliases(segment, dialect)
     standalone_aliases += _get_lambda_argument_columns(segment, dialect)
     standalone_aliases += _get_unpivot_table_aliases(segment, dialect)
+    standalone_aliases += _get_join_using_aliases(fc)
 
     table_aliases = []
     for table_expr, alias_info in aliases:
@@ -309,6 +522,24 @@ def _get_pivot_table_aliases(
                 pivot_table_aliases.append(pivot_table_alias)
 
     return pivot_table_aliases
+
+
+def _get_join_using_aliases(from_clause: BaseSegment) -> list[BaseSegment]:
+    """Get the aliases of USING join columns, as in Postgres ``USING (id) AS j``.
+
+    Such an alias names only the join columns, not a table, and the joined
+    tables keep their own names, so it is a standalone alias.
+    """
+    join_using_aliases: list[BaseSegment] = []
+    for join_clause in from_clause.recursive_crawl(
+        "join_clause",
+        no_recursive_seg_type=["select_statement", "merge_statement"],
+    ):
+        for alias_expression in join_clause.get_children("alias_expression"):
+            alias = alias_expression.get_child("identifier")
+            if alias and alias.raw not in [a.raw for a in join_using_aliases]:
+                join_using_aliases.append(alias)
+    return join_using_aliases
 
 
 def _get_unpivot_table_aliases(
@@ -377,6 +608,17 @@ def _get_unpivot_table_aliases(
     return unpivot_aliases
 
 
+# Dialects whose grammar has a dedicated lambda function, so that a lambda always
+# parses as a "lambda_function". It holds a "lambda_arrow", unless it's written with
+# duckdb's `LAMBDA` keyword. In these dialects a plain "->" binary operator is
+# something else - duckdb and trino also use it for JSON extraction - and must not
+# be read as a lambda.
+_LAMBDA_FUNCTION_DIALECTS = ("duckdb", "trino", "snowflake")
+
+# Dialects that parse a lambda as an ordinary expression with a "->" binary operator.
+_LAMBDA_EXPRESSION_DIALECTS = ("athena", "sparksql", "databricks")
+
+
 # Lambda arguments,
 # e.g. `x` and `y` in `x -> x is not null` and `(x, y) -> x + y`
 # are declared in-place, and are as such standalone – i.e. they do not reference
@@ -386,21 +628,32 @@ def _get_unpivot_table_aliases(
 def _get_lambda_argument_columns(
     segment: BaseSegment, dialect: Optional[Dialect]
 ) -> list[BaseSegment]:
-    if not dialect or dialect.name not in [
-        "athena",
-        "sparksql",
-        "duckdb",
-        "trino",
-        "databricks",
-        "snowflake",
-    ]:
-        # Only athena and sparksql are known to have lambda expressions,
-        # so all other dialects will have zero lambda columns
+    if not dialect:
+        return []
+
+    if dialect.name in _LAMBDA_FUNCTION_DIALECTS:
+        uses_lambda_function = True
+        crawl_types: tuple[str, ...] = ("lambda_function",)
+    elif dialect.name in _LAMBDA_EXPRESSION_DIALECTS:
+        uses_lambda_function = False
+        if "binary_operator" not in segment.descendant_type_set:
+            return []
+        crawl_types = ("expression",)
+    else:
+        # Dialects without lambda expressions have zero lambda columns.
         return []
 
     lambda_argument_columns: list[BaseSegment] = []
-    for potential_lambda in segment.recursive_crawl("expression", "lambda_function"):
-        potential_arrow = potential_lambda.get_child("binary_operator", "lambda_arrow")
+    for potential_lambda in segment.recursive_crawl(*crawl_types):
+        if uses_lambda_function:
+            potential_arrow = potential_lambda.get_child("lambda_arrow")
+            if not potential_arrow:
+                # DuckDB's `LAMBDA x: x + 1` has no arrow.
+                lambda_argument_columns += potential_lambda.get_children("parameter")
+                continue
+        else:
+            potential_arrow = potential_lambda.get_child("binary_operator")
+
         if potential_arrow and potential_arrow.raw == "->":
             arrow_operator = potential_arrow
             # The arguments will be before the arrow operator, so we get anything
@@ -414,7 +667,10 @@ def _get_lambda_argument_columns(
                 ),
             )
 
-            assert len(argument_segments) == 1
+            if len(argument_segments) != 1:
+                # Not a shape we recognise as a lambda parameter list. Contribute
+                # no columns rather than crashing the whole analyzer.
+                continue
             child_segment = argument_segments[0]
 
             if child_segment.is_type("bracketed"):

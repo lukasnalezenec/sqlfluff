@@ -82,12 +82,7 @@ class Rule_RF05(BaseRule):
         assert context.segment.is_type("naked_identifier", "quoted_identifier")
 
         # Get the ignore_words_list configuration.
-        try:
-            ignore_words_list = self.ignore_words_list
-        except AttributeError:
-            # First-time only, read the settings from configuration. This is
-            # very slow.
-            ignore_words_list = self._init_ignore_words_list()
+        ignore_words_list = self.ignore_words_list
 
         # Assume unquoted (we'll update if quoted)
         policy = self.unquoted_identifiers_policy
@@ -201,7 +196,7 @@ class Rule_RF05(BaseRule):
         # redshift allows a # at the beginning of temporary table names
         if (
             context.dialect.name == "redshift"
-            and identifier[0] == "#"
+            and identifier.startswith("#")
             and context.parent_stack
             and context.parent_stack[-1].is_type("table_reference")
         ):
@@ -218,23 +213,11 @@ class Rule_RF05(BaseRule):
 
         # Finally test if the remaining identifier is only made up of alphanumerics
         if identifiers_policy_applicable(policy, context.parent_stack) and not (
-            identifier.isalnum()
+            identifier == "" or identifier.isalnum()
         ):
             return LintResult(anchor=context.segment)
 
         return None
-
-    def _init_ignore_words_list(self) -> list[str]:
-        """Called first time rule is evaluated to fetch & cache the policy."""
-        ignore_words_config: str = str(getattr(self, "ignore_words"))
-        if ignore_words_config and ignore_words_config != "None":
-            self.ignore_words_list = self.split_comma_separated_string(
-                ignore_words_config.lower()
-            )
-        else:
-            self.ignore_words_list = []
-
-        return self.ignore_words_list
 
     @staticmethod
     def _is_aliased_select_clause_element(context: RuleContext) -> bool:

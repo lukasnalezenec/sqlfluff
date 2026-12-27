@@ -1,5 +1,349 @@
 rule: RF01
 
+test_athena_struct_fields:
+  pass_str: |
+    SELECT metadata.value FROM source_table;
+    SELECT a.metadata.value FROM source_table AS a;
+    SELECT "a".metadata.nested.value
+    FROM source_table AS "a" JOIN other_table AS b ON "a".id = b.id;
+    SELECT a.metadata.value FROM source_table AS a
+    UNION ALL SELECT b.metadata.value FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.metadata.value
+    );
+  configs:
+    core:
+      dialect: athena
+
+test_athena_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.metadata.value FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: athena
+    rules:
+      references.from:
+        force_enable: true
+
+test_athena_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.metadata.value
+    FROM source_table AS a JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: athena
+
+test_athena_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.value
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: athena
+
+test_duckdb_struct_fields:
+  pass_str: |
+    SELECT metadata.value FROM source_table;
+    SELECT a.metadata.value FROM source_table AS a;
+    SELECT "a".metadata.nested.value
+    FROM source_table AS "a" JOIN other_table AS b ON "a".id = b.id;
+    SELECT a.metadata.value FROM source_table AS a
+    UNION ALL SELECT b.metadata.value FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.metadata.value
+    );
+  configs:
+    core:
+      dialect: duckdb
+
+test_duckdb_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.metadata.value FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: duckdb
+    rules:
+      references.from:
+        force_enable: true
+
+test_duckdb_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.metadata.value
+    FROM source_table AS a JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: duckdb
+
+test_duckdb_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.value
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: duckdb
+
+test_redshift_struct_fields:
+  pass_str: |
+    SELECT metadata.value FROM source_table;
+    SELECT a.metadata.value FROM source_table AS a;
+    SELECT "a".metadata.nested.value
+    FROM source_table AS "a" JOIN other_table AS b ON "a".id = b.id;
+    SELECT a.metadata.value FROM source_table AS a
+    UNION ALL SELECT b.metadata.value FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.metadata.value
+    );
+  configs:
+    core:
+      dialect: redshift
+
+test_redshift_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.metadata.value FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: redshift
+    rules:
+      references.from:
+        force_enable: true
+
+test_redshift_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.metadata.value
+    FROM source_table AS a JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: redshift
+
+test_redshift_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.value
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: redshift
+
+test_impala_struct_fields:
+  pass_str: |
+    SELECT address.city FROM source_table;
+    SELECT a.address.city FROM source_table AS a;
+    SELECT `a`.address.city.name
+    FROM source_table AS `a` JOIN other_table AS b ON `a`.id = b.id;
+    SELECT a.address.city FROM source_table AS a
+    UNION ALL SELECT b.address.city FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.address.city
+    );
+  configs:
+    core:
+      dialect: impala
+
+test_impala_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.address.city FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: impala
+    rules:
+      references.from:
+        force_enable: true
+
+test_impala_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.address.city FROM source_table AS a
+    JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: impala
+
+test_impala_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.address.city
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: impala
+
+test_clickhouse_struct_fields:
+  pass_str: |
+    SELECT address.city FROM source_table;
+    SELECT a.address.city FROM source_table AS a;
+    SELECT `a`.address.city.name
+    FROM source_table AS `a` JOIN other_table AS b ON `a`.id = b.id;
+    SELECT a.address.city FROM source_table AS a
+    UNION ALL SELECT b.address.city FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.address.city
+    );
+  configs:
+    core:
+      dialect: clickhouse
+
+test_clickhouse_json_tuple_nested_columns:
+  # JSON subcolumns, named Tuple elements and Nested columns.
+  # https://clickhouse.com/docs/sql-reference/data-types/newjson
+  # https://clickhouse.com/docs/sql-reference/data-types/tuple
+  # https://clickhouse.com/docs/sql-reference/data-types/nested-data-structures/nested
+  pass_str: |
+    SELECT payload.order_id, payload.customer.email FROM events;
+    SELECT e.payload.order_id, e.meta.source, e.line_items.sku
+    FROM events AS e;
+    SELECT e.payload.order_id, o.meta.source
+    FROM events AS e JOIN orders AS o ON e.order_id = o.id;
+  configs:
+    core:
+      dialect: clickhouse
+
+test_clickhouse_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.address.city FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: clickhouse
+    rules:
+      references.from:
+        force_enable: true
+
+test_clickhouse_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.address.city FROM source_table AS a
+    JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: clickhouse
+
+test_clickhouse_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.address.city
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: clickhouse
+
+test_hive_struct_fields:
+  pass_str: |
+    SELECT metadata.value FROM source_table;
+    SELECT a.metadata.value FROM source_table AS a;
+    SELECT `a`.metadata.nested.value
+    FROM source_table AS `a` JOIN other_table AS b ON `a`.id = b.id;
+    SELECT a.metadata.value FROM source_table AS a
+    UNION ALL SELECT b.metadata.value FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.metadata.value
+    );
+  configs:
+    core:
+      dialect: hive
+
+test_hive_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.metadata.value FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: hive
+    rules:
+      references.from:
+        force_enable: true
+
+test_hive_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.metadata.value
+    FROM source_table AS a JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: hive
+
+test_hive_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.value
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: hive
+
+test_databricks_struct_fields:
+  pass_str: |
+    SELECT metadata.value FROM source_table;
+    SELECT a.metadata.value FROM source_table AS a;
+    SELECT `a`.metadata.nested.value
+    FROM source_table AS `a` JOIN other_table AS b ON `a`.id = b.id;
+    SELECT a.metadata.value FROM source_table AS a
+    UNION ALL SELECT b.metadata.value FROM other_table AS b;
+    SELECT a.id FROM source_table AS a WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = a.metadata.value
+    );
+  configs:
+    core:
+      dialect: databricks
+
+test_databricks_struct_fields_force_enable:
+  fail_str: |
+    SELECT a.metadata.value FROM source_table AS a;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: databricks
+    rules:
+      references.from:
+        force_enable: true
+
+test_databricks_unknown_struct_qualifier:
+  fail_str: |
+    SELECT missing.a.metadata.value
+    FROM source_table AS a JOIN other_table AS b ON a.id = b.id;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: databricks
+
+test_databricks_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT source_table.id FROM source_table WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.value
+    );
+  line_numbers: [3]
+  configs:
+    core:
+      dialect: databricks
+
 test_pass_object_referenced_1:
   # References in quotes in bigquery
   pass_str: SELECT bar.user_id FROM `foo.far.bar`
@@ -364,6 +708,228 @@ test_pass_trino_lambda_expression:
     core:
       dialect: trino
 
+test_trino_row_fields_from_single_table:
+  pass_str: |
+    SELECT metadata.sub_column, metadata.nested.value
+    FROM source_table;
+  configs:
+    core:
+      dialect: trino
+
+test_trino_row_fields_from_single_aliased_table:
+  pass_str: |
+    SELECT ci.metadata.sub_column, ci.metadata.nested.value
+    FROM source_table AS ci;
+  configs:
+    core:
+      dialect: trino
+
+test_trino_row_fields_from_single_quoted_aliased_table:
+  pass_str: |
+    SELECT "ci".metadata.sub_column
+    FROM catalog.schema.source_table AS "ci";
+  configs:
+    core:
+      dialect: trino
+
+test_trino_aliased_row_fields_force_enable:
+  fail_str: |
+    SELECT ci.metadata.sub_column
+    FROM source_table AS ci;
+  configs:
+    core:
+      dialect: trino
+    rules:
+      references.from:
+        force_enable: true
+
+test_trino_row_fields_in_union:
+  pass_str: |
+    SELECT a.metadata.value FROM first_table AS a
+    UNION ALL
+    SELECT b.metadata.value FROM second_table AS b;
+  configs:
+    core:
+      dialect: trino
+
+test_trino_row_fields_in_bracketed_union:
+  pass_str: |
+    (SELECT a.metadata.value FROM first_table AS a)
+    UNION ALL
+    (SELECT b.metadata.value FROM second_table AS b);
+  configs:
+    core:
+      dialect: trino
+
+test_trino_unknown_reference_in_union_force_enable:
+  fail_str: |
+    SELECT missing.value FROM first_table AS a
+    UNION ALL
+    SELECT b.id FROM second_table AS b;
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: trino
+    rules:
+      references.from:
+        force_enable: true
+
+test_trino_unknown_reference_in_union_join:
+  fail_str: |
+    (SELECT missing.value FROM first_table AS a
+    JOIN second_table AS b ON a.id = b.id)
+    UNION ALL
+    (SELECT c.id FROM third_table AS c);
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: trino
+
+test_trino_row_fields_force_enable:
+  fail_str: |
+    SELECT metadata.sub_column
+    FROM source_table;
+  configs:
+    core:
+      dialect: trino
+    rules:
+      references.from:
+        force_enable: true
+
+test_trino_unknown_reference_in_joined_subquery:
+  fail_str: |
+    SELECT a.x
+    FROM outer_tbl AS a
+    WHERE a.id IN (
+        SELECT bogus.id FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+    )
+  line_numbers: [4]
+  configs:
+    core:
+      dialect: trino
+
+test_trino_unknown_reference_in_joined_subquery_unaliased_parent:
+  fail_str: |
+    SELECT outer_tbl.x
+    FROM outer_tbl
+    WHERE outer_tbl.id IN (
+        SELECT bogus.id FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+    )
+  line_numbers: [4]
+  configs:
+    core:
+      dialect: trino
+
+test_trino_correlated_reference_in_joined_subquery:
+  pass_str: |
+    SELECT a.x
+    FROM outer_tbl AS a
+    WHERE a.id IN (
+        SELECT b.id FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE c.id = a.id
+    )
+  configs:
+    core:
+      dialect: trino
+
+test_trino_correlated_row_reference_in_joined_subquery:
+  pass_str: |
+    SELECT ci.id
+    FROM source_table AS ci
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = ci.metadata.sub_column
+    )
+  configs:
+    core:
+      dialect: trino
+
+test_trino_correlated_nested_row_reference_quoted_alias:
+  pass_str: |
+    SELECT "Ci".id
+    FROM source_table AS "Ci"
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = "Ci".metadata.nested.sub_column
+    )
+  configs:
+    core:
+      dialect: trino
+
+test_trino_correlated_row_reference_qualified_table:
+  pass_str: |
+    SELECT source_table.id
+    FROM catalog.schema.source_table
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = catalog.schema.source_table.metadata.sub_column
+            OR b.key = schema.source_table.metadata.sub_column
+            OR b.key = source_table.metadata.sub_column
+    )
+  configs:
+    core:
+      dialect: trino
+
+test_trino_row_reference_with_multiple_tables:
+  pass_str: |
+    SELECT a.metadata.nested.value
+    FROM first_table AS a
+    JOIN second_table AS b ON a.id = b.id;
+  configs:
+    core:
+      dialect: trino
+
+test_trino_unknown_correlated_row_reference:
+  fail_str: |
+    SELECT ci.id
+    FROM source_table AS ci
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.metadata.sub_column
+    )
+  line_numbers: [5]
+  configs:
+    core:
+      dialect: trino
+
+test_trino_correlated_row_reference_force_enable:
+  fail_str: |
+    SELECT ci.id
+    FROM source_table AS ci
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = ci.metadata.sub_column
+    )
+  line_numbers: [5]
+  configs:
+    core:
+      dialect: trino
+    rules:
+      references.from:
+        force_enable: true
+
+test_trino_unknown_row_qualifier_containing_parent_alias:
+  fail_str: |
+    SELECT ci.id
+    FROM source_table AS ci
+    WHERE EXISTS (
+        SELECT 1 FROM t2 AS b JOIN t3 AS c ON b.id = c.id
+        WHERE b.key = missing.ci.metadata.sub_column
+    )
+  line_numbers: [5]
+  configs:
+    core:
+      dialect: trino
+
+test_trino_unknown_reference_with_multiple_tables:
+  fail_str: |
+    SELECT missing.value
+    FROM first_table AS a
+    JOIN second_table AS b ON a.id = b.id;
+  configs:
+    core:
+      dialect: trino
+
 test_pass_vertica_lambda_expression:
   pass_str: |
     select
@@ -414,8 +980,9 @@ test_athena_apply_rule_if_multiple_tables:
     core:
       dialect: athena
 
-test_athena_apply_rule_if_one_aliased_table:
-  fail_str: |
+test_athena_struct_fields_from_one_aliased_table:
+  # The alias does not disambiguate an unqualified struct column named a.
+  pass_str: |
     select
         a.complex.key,
         a.complex.structure.val
@@ -862,3 +1429,438 @@ test_pass_tsql_containstable_join_arguments:
   configs:
     core:
       dialect: tsql
+
+test_pass_mysql_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # In MySQL the target table of an UPDATE is parsed as a from_expression,
+  # so the alias `p` is nested inside a from_expression_element. References
+  # to that alias inside a correlated subquery should still resolve.
+  pass_str: |
+    UPDATE llx_product AS p
+    SET p.stock = (
+        SELECT SUM(ps.reel)
+        FROM llx_product_stock AS ps
+        WHERE ps.fk_product = p.rowid
+    );
+  configs:
+    core:
+      dialect: mysql
+
+test_pass_snowflake_semantic_view_references:
+  # Semantic-view identifiers belong to the semantic model, not the outer FROM.
+  pass_str: |
+    SELECT order_date, revenue
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+        METRICS orders.revenue
+        WHERE orders.quantity * orders.unit_price > 100
+    )
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_snowflake_semantic_view_facts:
+  pass_str: |
+    SELECT order_id, unit_price
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_id
+        FACTS orders.unit_price
+    )
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_select_reference:
+  # Outer relational references remain subject to RF01.
+  fail_str: |
+    SELECT missing.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_where_reference:
+  fail_str: |
+    SELECT sv.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+    WHERE missing.order_date > sv.order_date
+  line_numbers: [6]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_semantic_view_outer_join_reference:
+  fail_str: |
+    SELECT sv.order_date
+    FROM SEMANTIC_VIEW(
+        analytics.semantic.sales_analysis
+        DIMENSIONS orders.order_date
+    ) AS sv
+    JOIN date_targets AS targets
+        ON missing.order_date = targets.order_date
+  line_numbers: [7]
+  configs:
+    core:
+      dialect: snowflake
+
+test_fail_snowflake_ordinary_outer_reference:
+  fail_str: |
+    SELECT missing.order_date
+    FROM orders
+  line_numbers: [1]
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_mysql_multi_table_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # Aliases of every target of a multi-table UPDATE (including joined
+  # tables) should resolve from correlated subqueries.
+  pass_str: |
+    UPDATE t1 AS a
+    INNER JOIN t2 AS b ON a.id = b.id
+    SET a.x = (
+        SELECT SUM(c.v)
+        FROM t3 AS c
+        WHERE c.k = b.id
+    );
+  configs:
+    core:
+      dialect: mysql
+
+test_pass_mysql_comma_multi_table_update_alias_correlated_subquery:
+  # https://github.com/sqlfluff/sqlfluff/issues/6147
+  # The comma-style multi-table UPDATE parses each target as a sibling
+  # from_expression (not a join_clause), so every alias must still resolve
+  # from a correlated subquery.
+  pass_str: |
+    UPDATE t1 AS a, t2 AS b
+    SET a.x = (
+        SELECT SUM(c.v)
+        FROM t3 AS c
+        WHERE c.k = b.id
+    );
+  configs:
+    core:
+      dialect: mysql
+
+test_pass_redundantly_bracketed_join_target_alias:
+  # https://github.com/sqlfluff/sqlfluff/issues/8382
+  # Redundant brackets nest the joined table in a further
+  # from_expression_element, so the alias has to be read from there rather
+  # than from the bracket group.
+  pass_str: |
+    SELECT a.x
+    FROM tbl_a AS a
+    INNER JOIN ((tbl_b AS b
+        INNER JOIN tbl_c AS c
+            ON b.id = c.id))
+        ON a.id = b.id;
+
+test_pass_redundantly_bracketed_join_target_alias_snowflake:
+  # The same statement in a dialect that overrides
+  # FromExpressionElementSegment, where even one bracket layer takes the new
+  # join target route.
+  pass_str: |
+    SELECT a.x
+    FROM tbl_a AS a
+    INNER JOIN (tbl_b AS b
+        INNER JOIN tbl_c AS c
+            ON b.id = c.id)
+        ON a.id = b.id;
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_redundantly_bracketed_join_target_alias_tsql:
+  # TSQL nests a table_expression per bracket pair rather than reaching the
+  # join target grammar, so the first table sits two layers down and one
+  # unwrap leaves it unfound.
+  pass_str: |
+    SELECT b.x
+    FROM a
+    LEFT JOIN ((b INNER JOIN c ON 1 = 1) LEFT JOIN d ON 1 = 1) ON 1 = 1;
+  configs:
+    core:
+      dialect: tsql
+
+test_fail_redundantly_bracketed_join_target_unknown_table_tsql:
+  # The same shape with a table that is not in the FROM clause, so the loop
+  # above cannot be passing by finding references that are not there.
+  fail_str: |
+    SELECT z.x
+    FROM a
+    LEFT JOIN ((b INNER JOIN c ON 1 = 1) LEFT JOIN d ON 1 = 1) ON 1 = 1;
+  violations:
+    - code: RF01
+      description: Reference 'z.x' refers to table/view not found in the FROM clause
+        or found in ancestor statement.
+      name: references.from
+      warning: false
+      fixes: []
+      start_line_no: 1
+      start_line_pos: 8
+      start_file_pos: 7
+      end_line_no: 1
+      end_line_pos: 9
+      end_file_pos: 8
+  configs:
+    core:
+      dialect: tsql
+
+test_fail_redundantly_bracketed_join_target_unknown_table:
+  # The counterpart to the two pass cases above. They run through the new
+  # bracketed join target, and a pass case cannot catch over-extraction there:
+  # a target the walk should not have produced only suppresses violations.
+  fail_str: |
+    SELECT z.x
+    FROM tbl_a AS a
+    INNER JOIN ((tbl_b AS b
+        INNER JOIN tbl_c AS c
+            ON b.id = c.id))
+        ON a.id = b.id;
+  violations:
+    - code: RF01
+      description: Reference 'z.x' refers to table/view not found in the FROM clause
+        or found in ancestor statement.
+      name: references.from
+      warning: false
+      fixes: []
+      start_line_no: 1
+      start_line_pos: 8
+      start_file_pos: 7
+      end_line_no: 1
+      end_line_pos: 9
+      end_file_pos: 8
+
+test_fail_redundantly_bracketed_join_target_unknown_table_snowflake:
+  # The same, in a dialect where even one bracket layer takes the new route.
+  fail_str: |
+    SELECT z.x
+    FROM tbl_a AS a
+    INNER JOIN (tbl_b AS b
+        INNER JOIN tbl_c AS c
+            ON b.id = c.id)
+        ON a.id = b.id;
+  violations:
+    - code: RF01
+      description: Reference 'z.x' refers to table/view not found in the FROM clause
+        or found in ancestor statement.
+      name: references.from
+      warning: false
+      fixes: []
+      start_line_no: 1
+      start_line_pos: 8
+      start_file_pos: 7
+      end_line_no: 1
+      end_line_pos: 9
+      end_file_pos: 8
+  configs:
+    core:
+      dialect: snowflake
+
+test_pass_bigquery_with_expression_variables:
+  # The variables of a WITH expression are declared in place.
+  pass_str: |
+    SELECT
+        WITH(a AS t.x, a + 1) AS y,
+        WITH(s AS STRUCT(1 AS f), s.f) AS z,
+        WITH(`v` AS STRUCT(1 AS f), v.f) AS w,
+        WITH(u AS STRUCT(1 AS f), `u`.f) AS q
+    FROM t
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_pass_bigquery_with_expression_variables_no_from:
+  pass_str: SELECT WITH(s AS STRUCT(1 AS f), s.f) AS z
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_fail_bigquery_with_expression_unknown_table:
+  fail_str: SELECT WITH(a AS 1, b.x + a) AS y FROM t
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_pass_bigquery_with_expression_variable_in_subquery:
+  # A subquery inside a WITH expression can use the variables before it.
+  pass_str: SELECT WITH(s AS STRUCT(1 AS f), (SELECT s.f FROM t)) AS z
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_fail_bigquery_with_expression_variable_in_own_subquery:
+  # A subquery in the assignment of a variable cannot use that variable.
+  fail_str: SELECT WITH(s AS (SELECT s.f FROM t), s) AS z
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_fail_bigquery_dbt_max_partition_without_dbt:
+  fail_str: SELECT DATE(_dbt_max_partition) FROM events
+  configs:
+    core:
+      dialect: bigquery
+      templater: raw
+    rules:
+      references.from:
+        force_enable: true
+
+test_pass_bigquery_dbt_max_partition_default_disabled:
+  pass_str: SELECT DATE(_dbt_max_partition) FROM events
+  configs:
+    core:
+      dialect: bigquery
+      templater: raw
+
+test_pass_case_insensitive_alias_reference:
+  # An unquoted reference resolves to an unquoted alias declared with
+  # different letter case, per the dialect's own casefold rules.
+  # https://github.com/sqlfluff/sqlfluff/issues/8594
+  pass_str: |
+    SELECT CI.id
+    FROM source_table AS ci
+    JOIN second_table AS b ON ci.id = b.id;
+
+test_pass_case_insensitive_unaliased_table_reference:
+  # The same applies to an unaliased table name, on a lower-folding dialect.
+  pass_str: |
+    SELECT SOURCE_TABLE.id
+    FROM source_table;
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_case_insensitive_reference_reversed_case:
+  # Declared upper-case, referenced lower-case.
+  pass_str: |
+    SELECT ci.id
+    FROM source_table AS CI
+    JOIN second_table AS b ON ci.id = b.id;
+
+test_pass_naked_reference_to_quoted_lower_table:
+  # In postgres an unquoted name folds to lower case, so it reaches a
+  # quoted lower-case table.
+  pass_str: |
+    SELECT MYTABLE.id
+    FROM "mytable";
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_naked_reference_to_quoted_upper_table:
+  # ansi folds unquoted names upward instead.
+  pass_str: |
+    SELECT mytable.id
+    FROM "MYTABLE";
+
+test_fail_quoted_identifier_case_mismatch:
+  # Quoted identifiers keep their case: unquoted MYTABLE folds to
+  # mytable, which is not "MYTABLE".
+  fail_str: |
+    SELECT "myschema".MYTABLE.id
+    FROM MYSCHEMA."MYTABLE";
+  configs:
+    core:
+      dialect: postgres
+
+test_fail_case_mismatch_case_sensitive_dialect:
+  # ClickHouse identifiers are case-sensitive (no casefold), so a
+  # different-case reference stays unresolved.
+  fail_str: |
+    SELECT CI.id
+    FROM source_table AS ci
+    JOIN second_table AS b ON ci.id = b.id;
+  configs:
+    core:
+      dialect: clickhouse
+
+test_pass_sqlite_trigger_upper_case_new_old:
+  # SQLite is case-insensitive, so the implicit trigger targets also
+  # resolve when referenced in a different case.
+  pass_str: |
+    CREATE TRIGGER x
+    AFTER UPDATE
+    ON y
+    BEGIN
+    SELECT 1 WHERE OLD.xyz != New.xyz;
+    END;
+  configs:
+    core:
+      dialect: sqlite
+
+test_pass_postgres_join_using_alias:
+  # Postgres 14+ can name the join columns of USING, and the joined tables
+  # keep their own names.
+  pass_str: |
+    SELECT j.id, a.x, b.y
+    FROM a
+    INNER JOIN b USING (id) AS j
+  configs:
+    core:
+      dialect: postgres
+
+test_fail_postgres_join_using_alias_from_subquery:
+  # The alias names the join columns in the subquery only.
+  fail_str: |
+    SELECT j.id
+    FROM (
+        SELECT a.id
+        FROM a
+        INNER JOIN b USING (id) AS j
+    ) AS s
+  configs:
+    core:
+      dialect: postgres
+
+test_pass_bigquery_model_argument:
+  # A model name isn't a reference to a table of the FROM clause.
+  pass_str: SELECT p.x FROM ML.PREDICT(MODEL ds.m, TABLE ds.a) AS p
+  configs:
+    core:
+      dialect: bigquery
+    rules:
+      references.from:
+        force_enable: true
+
+test_pass_sqlite_in_table_reference:
+  # A table name on the RHS of IN isn't a column reference to the FROM clause.
+  pass_str: SELECT a FROM t WHERE a IN main.s
+  configs:
+    core:
+      dialect: sqlite
+    rules:
+      references.from:
+        force_enable: true
+
+test_pass_mysql_table_statement_order_by_own_table:
+  pass_str: SELECT t1.n FROM t1 WHERE t1.n IN (TABLE t2 ORDER BY t2.a LIMIT 1)
+  configs:
+    core:
+      dialect: mysql

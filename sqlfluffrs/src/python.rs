@@ -1,6 +1,9 @@
 use pyo3::prelude::*;
 use sqlfluffrs_lexer::{PyLexer, PySQLLexError};
-use sqlfluffrs_parser::{PyHandle, PyMatchResult, PyNode, PyParser, PyTree, RsParseError};
+use sqlfluffrs_parser::{
+    PyFixPlan, PyLeafEditBatch, PyMatchResult, PyNode, PyParser, PyTree, RsParseError,
+    MISSING_REF_PREFIX,
+};
 use sqlfluffrs_python::marker::PyPositionMarker;
 use sqlfluffrs_python::templater::{
     fileslice::{PyRawFileSlice, PyTemplatedFileSlice},
@@ -12,9 +15,7 @@ use sqlfluffrs_python::token::{PyCaseFold, PyToken};
 #[pymodule(name = "sqlfluffrs", module = "sqlfluffrs")]
 fn sqlfluffrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let env = env_logger::Env::default().filter_or("RUST_LOG", "warn");
-    env_logger::Builder::from_env(env)
-        .try_init()
-        .unwrap_or_else(|_| log::warn!("env_logger already initialized!"));
+    let _ = env_logger::Builder::from_env(env).try_init();
     m.add_class::<PyCaseFold>()?;
     m.add_class::<PyToken>()?;
     m.add_class::<PyTemplatedFile>()?;
@@ -29,11 +30,24 @@ fn sqlfluffrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyParser>()?;
     // Arena tree (Rust-backed segment façade)
     m.add_class::<PyTree>()?;
-    m.add_class::<PyHandle>()?;
+    m.add_class::<PyLeafEditBatch>()?;
+    m.add_class::<PyFixPlan>()?;
     // Experimental Rust-native lint rule bindings (owned by sqlfluffrs_rules)
     sqlfluffrs_rules::python::register(m)?;
     // Add custom exception
     m.add("RsParseError", m.py().get_type::<RsParseError>())?;
+    // Rust-driven orchestration entrypoints (discover → render → lex → parse).
+    m.add_function(wrap_pyfunction!(
+        crate::engine_entry::engine_parse_paths,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        crate::engine_entry::engine_render_string,
+        m
+    )?)?;
+    // Sentinel prefix for missing-ref errors, shared with rust_parser.py so
+    // the two sides of the pyo3 boundary can't drift on the literal.
+    m.add("MISSING_REF_PREFIX", MISSING_REF_PREFIX)?;
     // TemplatedFile conversion-cache internals (weakref eviction + test
     // introspection).
     m.add_function(wrap_pyfunction!(
