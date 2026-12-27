@@ -39,6 +39,13 @@ impala_dialect.replace(
     )
 )
 
+impala_dialect.add(
+    ImpalaBracketHintGrammar=Bracketed(
+        OneOf("SHUFFLE", "NOSHUFFLE"),
+        bracket_type="square",
+    ),
+)
+
 
 class ValuesClauseSegment(ansi.ValuesClauseSegment):
     """A `VALUES` clause like in `INSERT` and `SELECT` for Impala.
@@ -260,7 +267,7 @@ class CreateTableAsSelectStatementSegment(BaseSegment):
 
 
 class InsertStatementSegment(BaseSegment):
-    """An `INSERT` statement.
+    """Impala `INSERT` with bracket hints and `VALUES`.
 
     Full Apache Impala `INSERT` reference here:
     https://impala.apache.org/docs/build/html/topics/impala_insert.html
@@ -268,41 +275,28 @@ class InsertStatementSegment(BaseSegment):
 
     type = "insert_statement"
 
+    _insert_target = Sequence(
+        OneOf("INTO", "OVERWRITE"),
+        Ref.keyword("TABLE", optional=True),
+        Ref("TableReferenceSegment"),
+        Bracketed(
+            Delimited(Ref("ColumnReferenceSegment")),
+            optional=True,
+        ),
+        Ref("PartitionSpecGrammar", optional=True),
+    )
+
     match_grammar = Sequence(
+        Ref("WithCompoundStatementSegment", optional=True),
         "INSERT",
+        Ref("ImpalaBracketHintGrammar", optional=True),
+        _insert_target,
         OneOf(
             Sequence(
-                "OVERWRITE",
-                Ref.keyword("TABLE", optional=True),
-                Indent,
-                Ref("TableReferenceSegment"),
-                Ref("PartitionSpecGrammar", optional=True),
-                Dedent,
-                Bracketed(
-                    OneOf("SHUFFLE", "NOSHUFFLE"), bracket_type="square", optional=True
-                ),
-                Ref("IfNotExistsGrammar", optional=True),
+                Ref("ImpalaBracketHintGrammar", optional=True),
                 Ref("SelectableGrammar"),
             ),
-            Sequence(
-                "INTO",
-                Ref.keyword("TABLE", optional=True),
-                Indent,
-                Ref("TableReferenceSegment"),
-                Sequence(
-                    Bracketed(Delimited(Sequence(Ref("ColumnReferenceSegment")))),
-                    optional=True,
-                ),
-                Ref("PartitionSpecGrammar", optional=True),
-                Dedent,
-                Bracketed(
-                    OneOf("SHUFFLE", "NOSHUFFLE"), bracket_type="square", optional=True
-                ),
-                OneOf(
-                    Ref("SelectableGrammar"),
-                    Ref("ValuesClauseSegment"),
-                ),
-            ),
+            Ref("ValuesClauseSegment"),
         ),
     )
 
