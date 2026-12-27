@@ -1328,18 +1328,21 @@ class ShutdownStatementSegment(BaseSegment):
     match_grammar = Sequence(
         Ref("ColonSegment"),
         "SHUTDOWN",
-        Bracketed(
-            Delimited(
-                OneOf(
-                    Sequence(
+        OneOf(
+            Bracketed(
+                Delimited(
+                    OneOf(
+                        Sequence(
+                            Ref("SingleIdentifierGrammar"),
+                            Ref("ColonSegment"),
+                            Ref("NumericLiteralSegment"),
+                        ),
                         Ref("SingleIdentifierGrammar"),
-                        Ref("ColonSegment"),
                         Ref("NumericLiteralSegment"),
                     ),
-                    Ref("SingleIdentifierGrammar"),
-                    Ref("NumericLiteralSegment"),
                 ),
             ),
+            Bracketed(),  # Allows empty parentheses, e.g. :SHUTDOWN();
             optional=True,
         ),
     )
