@@ -84,6 +84,7 @@ class StatementSegment(hive.StatementSegment):
             Ref("CreateTableAsSelectStatementSegment"),
             Ref("ComputeStatsStatementSegment"),
             Ref("InsertStatementSegment"),
+            Ref("UpsertStatementSegment"),
             Ref("InvalidateMetadataStatementSegment"),
             Ref("RefreshStatementSegment"),
         ]
@@ -303,6 +304,28 @@ class InsertStatementSegment(BaseSegment):
                     Ref("ValuesClauseSegment"),
                 ),
             ),
+        ),
+    )
+
+
+class UpsertStatementSegment(BaseSegment):
+    """Impala `UPSERT` statement."""
+
+    type = "upsert_statement"
+
+    match_grammar = Sequence(
+        "UPSERT",
+        Bracketed(OneOf("SHUFFLE", "NOSHUFFLE"), bracket_type="square", optional=True),
+        "INTO",
+        Ref.keyword("TABLE", optional=True),
+        Ref("TableReferenceSegment"),
+        Bracketed(
+            Delimited(Ref("ColumnReferenceSegment")),
+            optional=True,
+        ),
+        OneOf(
+            Ref("SelectableGrammar"),
+            Ref("ValuesClauseSegment"),
         ),
     )
 
