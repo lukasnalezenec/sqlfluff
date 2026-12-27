@@ -16,4 +16,3 @@ CREATE TABLE db.kudu_t (
 CREATE EXTERNAL TABLE db.like_t
   LIKE PARQUET '/data/sample.parquet'
   CACHED IN 'default_pool';
-
